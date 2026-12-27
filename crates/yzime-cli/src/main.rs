@@ -1,0 +1,144 @@
+//! `yzime-cli`：命令行查询与基准工具。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use yzime_core::{Engine, Fuzzy, Scheme};
+use yzime_dict::Dict;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut dict_path: Option<PathBuf> = None;
+    let mut queries: Vec<String> = Vec::new();
+    let mut scheme = Scheme::Pinyin;
+    let mut fuzzy = false;
+    let mut limit: usize = 10;
+    let mut bench: usize = 0;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict" => {
+                i += 1;
+                dict_path = args.get(i).map(PathBuf::from);
+            }
+            "--query" | "-q" => {
+                i += 1;
+                if let Some(q) = args.get(i) {
+                    queries.push(q.clone());
+                }
+            }
+            "--scheme" => {
+                i += 1;
+                scheme = match args.get(i).map(|s| s.as_str()) {
+                    Some("xhsp") | Some("xiaohe") => Scheme::Xiaohe,
+                    _ => Scheme::Pinyin,
+                };
+            }
+            "--fuzzy" => fuzzy = true,
+            "--limit" => {
+                i += 1;
+                limit = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(10);
+            }
+            "--bench" => {
+                i += 1;
+                bench = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            }
+            "--help" | "-h" => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                queries.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let dict_path = match dict_path {
+        Some(p) => p,
+        None => {
+            eprintln!("缺少 --dict");
+            print_help();
+            return ExitCode::from(2);
+        }
+    };
+
+    let t0 = Instant::now();
+    let dict = match Dict::open(&dict_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("打开词典失败: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let engine = Engine::new(
+        dict,
+        scheme,
+        if fuzzy { Fuzzy::common() } else { Fuzzy::none() },
+    );
+
+    if queries.is_empty() {
+        println!(
+            "词典条目 {}，jp 组 {}，打开 {:.2}ms",
+            engine.dict().len(),
+            engine.dict().jp_count(),
+            open_ms
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    for q in &queries {
+        let t = Instant::now();
+        let res = engine.query(q, limit);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "输入: {}  解析: {}  耗时: {:.3}ms  候选: {}",
+            q,
+            res.parsed
+                .as_ref()
+                .map(|p| format!("{} ({})", p.key_prefix(), if p.complete { "完整" } else { "前缀" }))
+                .unwrap_or_else(|| "无".to_string()),
+            ms,
+            res.candidates.len()
+        );
+        for (n, c) in res.candidates.iter().enumerate() {
+            println!(
+                "  {:>2}. {}  [{} w={} {:?}]",
+                n + 1,
+                c.value,
+                c.key,
+                c.weight,
+                c.source
+            );
+        }
+    }
+
+    if bench > 0 {
+        let inputs = ["zhong", "zhongguo", "zho", "zhongg", "zg", "zgr", "ren", "shi", "wo", "nihao", "xian", "zhongguorenmin"];
+        let t = Instant::now();
+        let mut total = 0usize;
+        for k in 0..bench {
+            let q = inputs[k % inputs.len()];
+            total += engine.query(q, 100).candidates.len();
+        }
+        let dt = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "基准: {} 次查询共 {:.2}ms，平均 {:.3}ms/次，候选合计 {}",
+            bench,
+            dt,
+            dt / bench as f64,
+            total
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn print_help() {
+    println!(
+        "用法: yzime-cli --dict <pinyin.yzd> [--scheme pinyin|xhsp] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
+    );
+}

@@ -1,0 +1,12 @@
+[package]
+name = "yzime-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "yzime-cli"
+path = "src/main.rs"
+
+[dependencies]
+yzime-dict = { path = "../yzime-dict" }
+yzime-core = { path = "../yzime-core" }

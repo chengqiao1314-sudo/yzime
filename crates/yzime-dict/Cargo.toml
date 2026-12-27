@@ -1,0 +1,20 @@
+[package]
+name = "yzime-dict"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "yzime_dict"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yzdict"
+path = "src/bin/yzdict.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_Security",
+] }

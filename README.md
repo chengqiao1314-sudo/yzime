@@ -1,0 +1,66 @@
+# 影子输入法原生重写（Yzime Native）
+
+影子输入法（AHK 版）的原生重写项目。目标是保留其“绿色免安装、不注册系统、词库/配置生态兼容”的定位，
+同时把输入热路径（按键 → 检索 → 候选 → 上屏）改为原生实现，解决原版卡顿、假死、钩子超时等问题。
+
+## 当前阶段
+
+阶段 1（M1）：绿色模式核心
+
+- 64 位单 exe，零运行时依赖
+- 低级键盘钩子（`WH_KEYBOARD_LL`），钩子回调不做重活
+- 全拼 / 小鹤双拼、简拼、模糊音
+- 紧凑 mmap 词典（由影子词库文本或 `ciku.db` 转换）
+- 分层窗口候选框（GDI，资源复用）
+- `SendInput` Unicode 上屏
+- 读取 `Data/Yzime.ini` 的基础配置
+
+后续阶段见 [docs/architecture.md](docs/architecture.md)。
+
+## 目录
+
+| 目录 | 内容 |
+|---|---|
+| `crates/yzime-dict` | 词典格式、构建工具 `yzdict`、mmap 读取与索引 |
+| `crates/yzime-core` | 拼音/双拼解析、模糊音、候选引擎 |
+| `crates/yzime-cli` | 命令行查询/基准工具 |
+| `crates/yzime-app` | Win32 输入法主程序 |
+| `docs/` | 架构设计与影子兼容性说明 |
+| `data/` | 本地词库与生成的 `.yzd`（不提交） |
+
+## 快速开始
+
+```bash
+# 1. 构建
+cargo build --release
+
+# 2. 用影子词库文本生成紧凑词典
+target/release/yzdict.exe build "D:/Downloads/影子输入法/拼音词库/最新的拼音词库【24.01.23】/pinyin_20250417191855.txt" data/pinyin.yzd
+
+# 3. 命令行验证
+target/release/yzime-cli.exe --dict data/pinyin.yzd --query zhongguo
+target/release/yzime-cli.exe --dict data/pinyin.yzd --query zg
+
+# 4. 运行输入法（需把 Data/pinyin.yzd 放到 exe 同目录的 Data 下）
+target/release/yzime-app.exe
+```
+
+## 运行与热键（M1）
+
+- 默认中文模式；`LShift` 单击切换中英；`CapsLock` 开启时字母直通。
+- `Space` 首选上屏，`Enter` 原始编码上屏，`Esc` 清空，`1-9/0` 选词，`↑/↓` 移动选中，`PgUp/PgDn` 或 `-`/`=` 翻页。
+- 中文标点：`,` `。` 等常用标点自动全角。
+- `Ctrl+Alt+F12` 启用/禁用输入法；`Ctrl+Alt+Shift+Q` 退出。
+- 配置读取 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
+- 自动化测试可设环境变量 `YZIME_TEST_INJECTED=1` 让钩子接受注入按键（正常使用不要设置）。
+
+## M1 验证结果
+
+- 真实词库（1,345,661 条）转换后 `pinyin.yzd` 63MB，mmap 打开 0.25ms。
+- 查询延迟（release，含候选去重/组装）：平均约 0.5ms/次（3000 次基准）。
+- 端到端（Notepad）：`nihao `→你好、`zhongguo `→中国、`zg `→这个、`shijie`+`2`→时节，全部正确上屏。
+
+## 许可
+
+本项目为独立重写实现，不复制影子输入法（AutoHotkey 版）的源代码，仅兼容其公开的数据格式。
+影子输入法原始作品的版权归原作者所有。
