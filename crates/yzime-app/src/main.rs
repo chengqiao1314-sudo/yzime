@@ -8,6 +8,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod float;
+mod tray;
 mod view;
 
 use std::cell::RefCell;
@@ -135,6 +137,8 @@ struct AppState {
     user_path: PathBuf,
     saver: AsyncSaver,
     user_dirty: bool,
+    /// 状态变化后待刷新托盘图标（钩子回调中只置标记，主线程再更新）
+    tray_dirty: bool,
 }
 
 thread_local! {
@@ -161,6 +165,43 @@ impl AppState {
     fn sync_user_dirty(&mut self) {
         if self.engine.user().is_dirty() {
             self.user_dirty = true;
+        }
+    }
+
+    /// 切换中/英（不直接操作托盘，由主线程 sync_tray 刷新）。
+    fn set_chinese(&mut self, chinese: bool) {
+        if self.chinese == chinese {
+            return;
+        }
+        self.chinese = chinese;
+        self.learn.abort();
+        self.clear();
+        self.dirty = true;
+        CandView::hide();
+        self.tray_dirty = true;
+    }
+
+    /// 启用/停用输入法。
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            self.learn.abort();
+            self.clear();
+            self.dirty = true;
+            CandView::hide();
+        }
+        self.tray_dirty = true;
+    }
+
+    /// 在主线程中刷新托盘与悬浮状态图标。
+    fn sync_tray(&mut self) {
+        if self.tray_dirty {
+            self.tray_dirty = false;
+            tray::update(self.host, self.chinese, self.enabled);
+            float::update(self.chinese, self.enabled);
         }
     }
 
@@ -267,12 +308,10 @@ impl AppState {
         // 全局控制热键
         if down && ctrl && alt {
             if vk == VK_F12 as u32 {
-                self.enabled = !self.enabled;
-                if !self.enabled {
-                    self.learn.abort();
-                    self.clear();
-                    self.dirty = true;
-                    CandView::hide();
+                let target = !self.enabled;
+                self.set_enabled(target);
+                unsafe {
+                    PostMessageW(self.host, WM_APP_KEY, 0, 0);
                 }
                 return true;
             }
@@ -291,11 +330,11 @@ impl AppState {
                 self.lshift_other = false;
             } else {
                 if self.lshift_down && !self.lshift_other {
-                    self.chinese = !self.chinese;
-                    self.learn.abort();
-                    self.clear();
-                    self.dirty = true;
-                    CandView::hide();
+                    let target = !self.chinese;
+                    self.set_chinese(target);
+                    unsafe {
+                        PostMessageW(self.host, WM_APP_KEY, 0, 0);
+                    }
                 }
                 self.lshift_down = false;
             }
@@ -655,12 +694,66 @@ unsafe extern "system" fn host_proc(
             }
             0
         }
+        tray::WM_TRAY => {
+            match lparam as u32 {
+                WM_LBUTTONUP => toggle_chinese_from_status(),
+                WM_RBUTTONUP => show_status_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        float::WM_FLOAT_ACTION => {
+            match wparam {
+                float::FLOAT_ACT_TOGGLE_ZH => toggle_chinese_from_status(),
+                float::FLOAT_ACT_MENU => show_status_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 托盘/悬浮图标左键：切换中/英。
+fn toggle_chinese_from_status() {
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else { return };
+        let target = !st.chinese;
+        st.set_chinese(target);
+        st.sync_tray();
+    });
+}
+
+/// 托盘/悬浮图标右键：弹出菜单并执行命令。
+fn show_status_menu(hwnd: HWND) {
+    let info = STATE.with(|s| s.borrow().as_ref().map(|st| (st.chinese, st.enabled)));
+    let Some((chinese, enabled)) = info else {
+        return;
+    };
+    let Some(cmd) = tray::show_menu(hwnd, chinese, enabled) else {
+        return;
+    };
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else { return };
+        match cmd {
+            tray::TrayCommand::Chinese => st.set_chinese(true),
+            tray::TrayCommand::English => st.set_chinese(false),
+            tray::TrayCommand::ToggleEnabled => {
+                let target = !st.enabled;
+                st.set_enabled(target);
+            }
+            tray::TrayCommand::Quit => unsafe {
+                PostQuitMessage(0);
+            },
+        }
+        st.sync_tray();
+    });
 }
 
 /// 把用户层最新快照交给后台线程原子落盘（无变化时跳过）。
@@ -714,6 +807,12 @@ fn process_events() {
             refresh_view();
         }
     }
+    // 主线程中刷新托盘状态（钩子回调里只置 tray_dirty 标记）
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.sync_tray();
+        }
+    });
 }
 
 fn refresh_view() {
@@ -952,11 +1051,14 @@ fn main() {
             user_path,
             saver: AsyncSaver::start(),
             user_dirty: false,
+            tray_dirty: false,
         });
     });
     unsafe {
         SetTimer(host, TIMER_SAVE, 1000, None);
     }
+    tray::add(host, true, true);
+    float::create(host, true, true);
 
     let hook = unsafe {
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0)
@@ -983,6 +1085,8 @@ fn main() {
         }
         UnhookWindowsHookEx(hook);
     }
+    tray::remove(host);
+    float::destroy();
     // 退出前同步落盘，避免丢失最后一次自学习/调频
     STATE.with(|s| {
         if let Some(st) = s.borrow().as_ref() {

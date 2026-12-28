@@ -131,3 +131,11 @@
 - 五笔/形码：`Scheme::Wubi` 直接按编码查词典（精确优先，再补编码前缀），不做拼音解析与模糊音。
 - 导出工具 `tools/export_shadow.py` 从影子 `ciku.db`/`ciku_extend.db` 导出 `wubi98.tsv`、`wubi86.tsv`、
   `customs.txt`、`symbol.txt`，并复制 `@fzm.txt`、`@s2t.txt`。
+
+## 10. 状态图标与候选窗布局
+
+- 托盘图标（`tray.rs`，`Shell_NotifyIconW`）与悬浮状态图标（`float.rs`，置顶 `WS_EX_NOACTIVATE` 小窗）
+  共用同一状态：绿「中」/ 蓝「英」/ 灰「停」。左键切换中英，右键弹出菜单（中文/英文/启用停用/退出）；
+  悬浮图标支持按住拖动。钩子回调中只置 `tray_dirty` 标记并 `PostMessage` 唤醒主循环，图标更新在主线程完成。
+- 候选窗行高取 `GetTextMetricsW` 的 `tmHeight + tmExternalLeading`（而非仅由字号换算的字符高度），
+  拼音行、候选行与高亮背景均按实际行高布局，避免大字号（如 `FontSize=20`）时底部被截断。

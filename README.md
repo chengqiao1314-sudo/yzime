@@ -68,12 +68,16 @@ python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01
 target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
 ```
 
-## 运行与热键（M1）
+## 运行与热键
 
 - 默认中文模式；`LShift` 单击切换中英；`CapsLock` 开启时字母直通。
 - `Space` 首选上屏，`Enter` 原始编码上屏，`Esc` 清空，`1-9/0` 选词，`↑/↓` 移动选中，`PgUp/PgDn` 或 `-`/`=` 翻页。
 - 中文标点：`,` `。` 等常用标点自动全角。
 - `Ctrl+Alt+F12` 启用/禁用输入法；`Ctrl+Alt+Shift+Q` 退出。
+- 状态提示与操作入口：
+  - 桌面右下角有**悬浮状态图标**（绿=中文、蓝=英文、灰=停用），左键点击切换中/英，右键菜单可切换中英、启用/停用、退出；按住可拖动位置。
+  - 系统托盘也有同款状态图标（Windows 11 若被折叠在 `^` 内，可拖到任务栏常显），交互与悬浮图标一致。
+  - 启动时会弹出一次气泡提示；悬浮/托盘图标均为 `WS_EX_NOACTIVATE`，点击不会抢走当前输入框焦点。
 - 配置读取 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
 - 自学习/调频配置（`[Settings]`）：`Learning`（默认 1）、`Wordfrequency`（默认 0）、`decfre`、`fixedword`、`Tofirst`。
 - 其它配置（`[Settings]`）：`Traditional=1` 开启简繁转换；`fuzhuma=1` 开启辅助码（输入 `拼音\码`）；

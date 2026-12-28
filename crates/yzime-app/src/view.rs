@@ -44,7 +44,8 @@ pub struct CandView {
     dpi: u32,
     pad: i32,
     gap: i32,
-    font_h: i32,
+    /// 字体实际行高（含内部行距），避免按字符高度裁剪文字
+    line_h: i32,
     preedit: String,
     items: Vec<CandItem>,
     selected: usize,
@@ -136,6 +137,26 @@ impl CandView {
             if font.is_null() {
                 return false;
             }
+            // 取字体的真实行高（TEXTMETRIC.tmHeight 含内部行距），
+            // 仅用字号算出的字符高度会导致拼音行与候选行底部被截断。
+            let line_h = {
+                let mut tm: TEXTMETRICW = std::mem::zeroed();
+                let screen = GetDC(std::ptr::null_mut());
+                let measured = if !screen.is_null() {
+                    let old = SelectObject(screen, font as HGDIOBJ);
+                    let ok = GetTextMetricsW(screen, &mut tm) != 0;
+                    SelectObject(screen, old);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    ok
+                } else {
+                    false
+                };
+                if measured {
+                    (tm.tmHeight + tm.tmExternalLeading).max(font_h)
+                } else {
+                    font_h
+                }
+            };
             let bg = CreateSolidBrush(cfg.bg);
             let sel_bg = CreateSolidBrush(cfg.focus_bg);
             let border = CreateSolidBrush(cfg.border);
@@ -153,7 +174,7 @@ impl CandView {
                 dpi,
                 pad,
                 gap,
-                font_h,
+                line_h,
                 preedit: String::new(),
                 items: Vec::new(),
                 selected: 0,
@@ -203,7 +224,7 @@ impl CandView {
             let mut x = self.pad;
             let mut layout = Vec::with_capacity(items.len());
             for t in items {
-                let tw = measure_text(hdc, t).max(self.font_h / 2);
+                let tw = measure_text(hdc, t).max(self.line_h / 2);
                 layout.push(CandItem {
                     text: t.clone(),
                     x0: x,
@@ -216,12 +237,12 @@ impl CandView {
             ReleaseDC(self.hwnd, hdc);
 
             let items_w = if layout.is_empty() { 0 } else { x - self.gap + self.pad };
-            let width = items_w.max(pre_w + self.pad * 2).max(self.pad * 2 + self.font_h);
+            let width = items_w.max(pre_w + self.pad * 2).max(self.pad * 2 + self.line_h);
             let row_gap = self.pad / 2;
             let height = if layout.is_empty() {
-                self.pad * 2 + self.font_h
+                self.pad * 2 + self.line_h
             } else {
-                self.pad * 2 + self.font_h * 2 + row_gap
+                self.pad * 2 + self.line_h * 2 + row_gap
             };
 
             self.preedit = preedit.to_string();
@@ -284,7 +305,7 @@ impl CandView {
             left: self.pad,
             top: self.pad,
             right: w - self.pad,
-            bottom: self.pad + self.font_h,
+            bottom: self.pad + self.line_h,
         };
         DrawTextW(
             mem,
@@ -295,13 +316,13 @@ impl CandView {
         );
 
         // 候选行
-        let row_top = self.pad + self.font_h + self.pad / 2;
+        let row_top = self.pad + self.line_h + self.pad / 2;
         for (i, item) in self.items.iter().enumerate() {
             let mut r = RECT {
                 left: item.x0,
                 top: row_top,
                 right: item.x1,
-                bottom: row_top + self.font_h,
+                bottom: row_top + self.line_h,
             };
             if i == self.selected {
                 FillRect(mem, &r, self.sel_bg);
@@ -362,7 +383,7 @@ unsafe fn measure_text(hdc: HDC, s: &str) -> i32 {
 }
 
 /// 返回光标所在显示器的工作区 (left, top, right, bottom)。
-fn work_area(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+pub fn work_area(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     unsafe {
         let pt = windows_sys::Win32::Foundation::POINT { x, y };
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
