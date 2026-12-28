@@ -28,6 +28,10 @@
 - 五笔方案（`Inputscheme=wubi98|wubi86`，词典 `Data/wubi98.yzd` / `wubi86.yzd`）
 - 常用设置面板（悬浮/托盘右键「设置…」）：方案、候选字体/字号、每页候选数、简繁/辅助码/模糊音、
   自学习/动态调频/重码降频/字频固定/一次到顶、悬浮与托盘图标显隐；保存写回 `Data/Yzime.ini` 并热重载（无需重启）
+- 外观/皮肤（设置面板「外观…」）：候选框水平/垂直内边距、候选间距、高亮内边距、行内留白、行间距、边框宽度（0-6），
+  以及背景/文字/高亮背景/高亮文字/编码/边框 6 种颜色；保存后立即重建候选窗并写回 `[GuiStyle]`
+- 中英混输：中文模式下输入无法解析的英文（如 `rust`）时回退为原始输入候选（`Raw`），候选窗保持显示，
+  空格/回车/数字原样上屏，不参与调频与自学习
 - 词库管理（设置面板「词库管理…」窗口 + `yzime-cli words` 子命令）：
   - 导入文本/TSV（`key\tvalue[\tweight]` 或 `key=value[=weight]`）与影子 `ciku.db`（内置纯 Rust 只读 SQLite 解析，无第三方依赖）；
   - 按当前方案规范化编码（`ceshi` → `ce'shi`），合并进用户层 `Data/user.yzu`：同词取高权重，基础词典已有且权重不低于导入值的跳过；
@@ -35,7 +39,7 @@
   - 导入/整理/删除后热重载引擎（无需重启）
 - 词库导出工具 `tools/export_shadow.py`（影子 SQLite 表 → 文本/TSV）
 
-后续阶段见 [docs/architecture.md](docs/architecture.md)。
+完整使用说明见 [docs/usage.md](docs/usage.md)；后续阶段见 [docs/architecture.md](docs/architecture.md)。
 
 ## 目录
 
@@ -119,7 +123,7 @@ target/release/yzime-cli.exe words --user Data/user.yzu export user-export.tsv
 
 ## M1 验证结果
 
-- 真实词库（1,345,661 条）转换后 `pinyin.yzd` 63MB，mmap 打开 0.25ms。
+- 真实词库（24.01.23 新版文本，按 `(key, value)` 去重后 1,345,215 条）转换后 `pinyin.yzd` 63MB，mmap 打开 0.25ms。
 - 查询延迟（release，含候选去重/组装）：平均约 0.5ms/次（3000 次基准）。
 - 端到端（Notepad）：`nihao `→你好、`zhongguo `→中国、`zg `→这个、`shijie`+`2`→时节，全部正确上屏。
 

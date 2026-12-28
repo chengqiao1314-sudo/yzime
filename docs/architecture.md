@@ -128,6 +128,9 @@
 - 辅助码输入：`拼音\辅助码`（如 `zhongguo\ak`）；多字词按辅助码子序列匹配，单字按前缀匹配；无匹配时回退为不过滤。
   输入含 `\` 时单次选词也触发自学习判定（对应影子 `Learnfg+InStr(input,"\")>1`）。
 - 符号/命令：中文模式下 `\` + 字母进入符号查询，候选来源 `Symbol`，选中后直接上屏，不参与调频/自学习。
+- 原始输入回退：查询结果为空且输入非空时（如英文 `rust` 无法按拼音解析），引擎追加一个 `Raw` 候选
+  （`value`/`key` 为规范化输入，权重 0），保证候选窗不消失；选中 `Raw` 时直接上屏，不参与调频/自学习。
+  符号命令（`\zzz` 无匹配）不回退，保持原有行为。
 - 五笔/形码：`Scheme::Wubi` 直接按编码查词典（精确优先，再补编码前缀），不做拼音解析与模糊音。
 - 导出工具 `tools/export_shadow.py` 从影子 `ciku.db`/`ciku_extend.db` 导出 `wubi98.tsv`、`wubi86.tsv`、
   `customs.txt`、`symbol.txt`，并复制 `@fzm.txt`、`@s2t.txt`。
@@ -139,22 +142,28 @@
   悬浮图标支持按住拖动。钩子回调中只置 `tray_dirty` 标记并 `PostMessage` 唤醒主循环，图标更新在主线程完成。
 - 候选窗行高取 `GetTextMetricsW` 的 `tmHeight + tmExternalLeading`（而非仅由字号换算的字符高度），
   拼音行、候选行与高亮背景均按实际行高布局，避免大字号（如 `FontSize=20`）时底部被截断。
-  候选窗另有外边距（左右 18、上下 14 逻辑像素）、行内留白与高亮块左右内边距，避免文字贴边。
+  候选窗的外边距、候选间距、高亮内边距、行内留白、行间距与边框宽度均来自 `Config` 的皮肤字段
+  （默认 `PadX=18`/`PadY=14`/`Gap=18`/`ItemPadX=5`/`RowGap=8`/`RowPadY=8`/`BorderWidth=1` 逻辑像素），
+  按 DPI 缩放，可在「设置… → 外观…」中调整。
 
 ## 11. 常用设置面板与热重载
 
 - 入口：悬浮状态图标 / 托盘图标右键菜单「设置…」。
-- 实现（`settings.rs`）：原生 Win32 控件窗口（`COMBOBOX` 方案、`EDIT` 字体/字号/候选数、`BUTTON` 复选开关、保存/取消）。
+- 实现（`settings.rs`）：原生 Win32 控件窗口（`COMBOBOX` 方案、`EDIT` 字体/字号/候选数、`BUTTON` 复选开关、保存/取消/外观/词库管理）。
   焦点在设置窗口内时键盘钩子直接放行按键，避免编辑字体名等输入被截获；打开设置前结束当前输入会话并隐藏候选窗。
+- 外观/皮肤窗口（`skin.rs`，设置面板「外观…」）：布局 Edit（`PadX`/`PadY`/`Gap`/`ItemPadX`/`RowPadY`/`RowGap`/`BorderWidth`）
+  与 6 个颜色按钮（`ChooseColorW`，背景/文字/高亮背景/高亮文字/编码/边框），保存后经 `apply_config` 写回 `[GuiStyle]` 并重建候选窗；
+  焦点在皮肤窗口内时钩子同样放行按键。
 - 可调项：输入方案（全拼/小鹤双拼/五笔 98/五笔 86）、候选字体、候选字号（10–48）、每页候选数（1–9）、
   简繁转换、辅助码、模糊音、自学习、动态调频、重码词降频、字频固定、一次到顶、显示悬浮图标、显示托盘图标。
 - 保存（`Config::save_to`）：读取现有 `Data/Yzime.ini`，保留其它段落、键与注释，就地更新本程序管理的键
   （`[Settings]`：`Inputscheme`/`Traditional`/`fuzhuma`/`mhy`/`Learning`/`Wordfrequency`/`decfre`/`fixedword`/`Tofirst`/`ShowFloat`/`ShowTray`；
-  `[GuiStyle]`：`FontSize`/`ListNum`/`TextFont`），缺失的键补写到对应段落末尾，保留 BOM 与换行风格。
-- 热重载（`apply_settings`）：
+  `[GuiStyle]`：`FontSize`/`ListNum`/`TextFont`/`BackgroundColor`/`TextColor`/`FocusBackColor`/`FocusColor`/`CodeColor`/`BorderColor`/`PadX`/`PadY`/`Gap`/`ItemPadX`/`RowGap`/`RowPadY`/`BorderWidth`），
+  缺失的键补写到对应段落末尾，保留 BOM 与换行风格；颜色写为 `RRGGBB` 十六进制。
+- 热重载（`apply_settings` / `apply_config`）：`apply_settings` 仅把表单映射为完整 `Config` 后交给 `apply_config`，皮肤窗口也复用 `apply_config`：
   - 方案/词典变化：先 `Dict::open` 校验新词典，失败则弹提示且不保存；成功后 `Engine::replace_dict` 切换（保留用户层）。
   - 模糊音：`Engine::set_fuzzy`；辅助码：`Engine::set_fzm`（按 `fuzhuma` 加载或清空 `@fzm.txt`）；简繁：按 `Traditional` 加载或清空 `@s2t.txt`。
-  - 字体/字号/配色变化：`CandView::recreate` 重建候选窗与字体/画刷。
+  - 字体/字号/配色/皮肤布局变化：`CandView::recreate` 重建候选窗与字体/画刷。
   - `ShowFloat`/`ShowTray`：动态创建或销毁悬浮窗/托盘图标，状态颜色沿用当前中/英/停用状态。
 
 ## 12. 词库导入与整理

@@ -11,6 +11,7 @@ mod config;
 mod float;
 mod lexicon;
 mod settings;
+mod skin;
 mod tray;
 mod view;
 
@@ -230,10 +231,10 @@ impl AppState {
         let cand = self.candidates[idx.min(self.candidates.len() - 1)].clone();
         let text = cand.value.clone();
 
-        // 自定义短语 / 符号：直接上屏，不参与调频与自学习
+        // 自定义短语 / 符号 / 原始输入回退：直接上屏，不参与调频与自学习
         if matches!(
             cand.source,
-            CandidateSource::Custom | CandidateSource::Symbol
+            CandidateSource::Custom | CandidateSource::Symbol | CandidateSource::Raw
         ) {
             self.learn.abort();
             self.clear();
@@ -318,7 +319,7 @@ impl AppState {
     /// 在钩子回调中调用：决定是否吞掉按键，并只做入队。
     fn on_hook_key(&mut self, vk: u32, down: bool) -> bool {
         // 焦点在设置/词库管理窗口内时放行所有按键，避免输入被钩子截获
-        if settings::owns_foreground() || lexicon::owns_foreground() {
+        if settings::owns_foreground() || lexicon::owns_foreground() || skin::owns_foreground() {
             return false;
         }
         let ctrl = key_down(VK_CONTROL as i32);
@@ -802,48 +803,61 @@ fn open_settings() {
 
 /// 应用设置面板提交的修改：校验词典、写回 Yzime.ini 并热重载各组件。
 pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
+    let Some(old) = current_config() else {
+        return Ok(());
+    };
+    let mut new_cfg = old;
+    match form.scheme_idx {
+        1 => {
+            new_cfg.scheme = Scheme::Xiaohe;
+            new_cfg.dict_file = "pinyin.yzd".to_string();
+        }
+        2 => {
+            new_cfg.scheme = Scheme::Wubi;
+            new_cfg.dict_file = "wubi98.yzd".to_string();
+        }
+        3 => {
+            new_cfg.scheme = Scheme::Wubi;
+            new_cfg.dict_file = "wubi86.yzd".to_string();
+        }
+        _ => {
+            new_cfg.scheme = Scheme::Pinyin;
+            new_cfg.dict_file = "pinyin.yzd".to_string();
+        }
+    }
+    new_cfg.font_name = form.font_name;
+    new_cfg.font_size = form.font_size.clamp(10, 48);
+    new_cfg.page_size = form.page_size.clamp(1, 9);
+    new_cfg.traditional = form.traditional;
+    new_cfg.fuzhuma = form.fuzhuma;
+    new_cfg.fuzzy = if form.fuzzy {
+        Fuzzy::common()
+    } else {
+        Fuzzy::none()
+    };
+    new_cfg.learning = form.learning;
+    new_cfg.wordfrequency = form.wordfrequency;
+    new_cfg.decfre = form.decfre;
+    new_cfg.fixedword = form.fixedword;
+    new_cfg.tofirst = form.tofirst;
+    new_cfg.show_float = form.show_float;
+    new_cfg.show_tray = form.show_tray;
+    apply_config(new_cfg)
+}
+
+/// 返回当前生效配置的副本（外观设置窗口使用）。
+pub fn current_config() -> Option<Config> {
+    STATE.with(|s| s.borrow().as_ref().map(|st| st.cfg.clone()))
+}
+
+/// 校验并应用一份完整配置：写回 `Yzime.ini` 并热重载各组件。
+pub fn apply_config(new_cfg: Config) -> Result<(), String> {
     STATE.with(|s| {
         let mut b = s.borrow_mut();
         let Some(st) = b.as_mut() else {
             return Ok(());
         };
         let old = st.cfg.clone();
-        let mut new_cfg = old.clone();
-        match form.scheme_idx {
-            1 => {
-                new_cfg.scheme = Scheme::Xiaohe;
-                new_cfg.dict_file = "pinyin.yzd".to_string();
-            }
-            2 => {
-                new_cfg.scheme = Scheme::Wubi;
-                new_cfg.dict_file = "wubi98.yzd".to_string();
-            }
-            3 => {
-                new_cfg.scheme = Scheme::Wubi;
-                new_cfg.dict_file = "wubi86.yzd".to_string();
-            }
-            _ => {
-                new_cfg.scheme = Scheme::Pinyin;
-                new_cfg.dict_file = "pinyin.yzd".to_string();
-            }
-        }
-        new_cfg.font_name = form.font_name;
-        new_cfg.font_size = form.font_size.clamp(10, 48);
-        new_cfg.page_size = form.page_size.clamp(1, 9);
-        new_cfg.traditional = form.traditional;
-        new_cfg.fuzhuma = form.fuzhuma;
-        new_cfg.fuzzy = if form.fuzzy {
-            Fuzzy::common()
-        } else {
-            Fuzzy::none()
-        };
-        new_cfg.learning = form.learning;
-        new_cfg.wordfrequency = form.wordfrequency;
-        new_cfg.decfre = form.decfre;
-        new_cfg.fixedword = form.fixedword;
-        new_cfg.tofirst = form.tofirst;
-        new_cfg.show_float = form.show_float;
-        new_cfg.show_tray = form.show_tray;
 
         // 方案/词典变化：先尝试加载新词典；失败则不保存、不改动当前状态
         let scheme_changed = new_cfg.scheme != old.scheme || new_cfg.dict_file != old.dict_file;
@@ -901,7 +915,14 @@ pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
             || new_cfg.focus_bg != old.focus_bg
             || new_cfg.focus_text != old.focus_text
             || new_cfg.code_color != old.code_color
-            || new_cfg.border != old.border;
+            || new_cfg.border != old.border
+            || new_cfg.pad_x != old.pad_x
+            || new_cfg.pad_y != old.pad_y
+            || new_cfg.gap != old.gap
+            || new_cfg.item_pad_x != old.item_pad_x
+            || new_cfg.row_gap != old.row_gap
+            || new_cfg.row_pad_y != old.row_pad_y
+            || new_cfg.border_width != old.border_width;
         if view_changed {
             CandView::recreate(&new_cfg);
         }

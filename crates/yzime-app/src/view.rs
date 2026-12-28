@@ -52,6 +52,8 @@ pub struct CandView {
     item_pad_x: i32,
     /// 编码行与候选行之间的间距
     row_gap: i32,
+    /// 边框宽度（物理像素，0 表示无边框）
+    border_w: i32,
     /// 字体实际行高（含内部行距），避免按字符高度裁剪文字
     line_h: i32,
     /// 每行绘制高度（行高 + 上下内边距，让文字与高亮块留白）
@@ -170,12 +172,18 @@ impl CandView {
             let bg = CreateSolidBrush(cfg.bg);
             let sel_bg = CreateSolidBrush(cfg.focus_bg);
             let border = CreateSolidBrush(cfg.border);
-            let pad_x = mul_div(18, dpi as i32, 96);
-            let pad_y = mul_div(14, dpi as i32, 96);
-            let gap = mul_div(18, dpi as i32, 96);
-            let item_pad_x = mul_div(5, dpi as i32, 96);
-            let row_gap = mul_div(8, dpi as i32, 96);
-            let row_h = line_h + mul_div(8, dpi as i32, 96);
+            let pad_x = mul_div(cfg.pad_x.max(0), dpi as i32, 96);
+            let pad_y = mul_div(cfg.pad_y.max(0), dpi as i32, 96);
+            let gap = mul_div(cfg.gap.max(0), dpi as i32, 96);
+            let item_pad_x = mul_div(cfg.item_pad_x.max(0), dpi as i32, 96);
+            let row_gap = mul_div(cfg.row_gap.max(0), dpi as i32, 96);
+            let row_h = line_h + mul_div(cfg.row_pad_y.max(0), dpi as i32, 96);
+            let bw_logical = cfg.border_width.clamp(0, 6);
+            let border_w = if bw_logical > 0 {
+                mul_div(bw_logical, dpi as i32, 96).max(1)
+            } else {
+                0
+            };
             let view = CandView {
                 hwnd,
                 font,
@@ -191,6 +199,7 @@ impl CandView {
                 gap,
                 item_pad_x,
                 row_gap,
+                border_w,
                 line_h,
                 row_h,
                 preedit: String::new(),
@@ -380,7 +389,18 @@ impl CandView {
             );
         }
 
-        FrameRect(mem, &rc, self.border);
+        // 可配置边框宽度（逐圈描边）
+        for i in 0..self.border_w {
+            let r = RECT {
+                left: rc.left + i,
+                top: rc.top + i,
+                right: rc.right - i,
+                bottom: rc.bottom - i,
+            };
+            if r.right > r.left && r.bottom > r.top {
+                FrameRect(mem, &r, self.border);
+            }
+        }
         let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old_font);
         SelectObject(mem, old_bmp);

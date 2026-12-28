@@ -41,6 +41,20 @@ pub struct Config {
     pub focus_text: u32,
     pub code_color: u32,
     pub border: u32,
+    /// 候选窗左右外边距（逻辑像素）
+    pub pad_x: i32,
+    /// 候选窗上下外边距（逻辑像素）
+    pub pad_y: i32,
+    /// 候选之间的水平间距（逻辑像素）
+    pub gap: i32,
+    /// 选中高亮块相对文字的左右内边距（逻辑像素）
+    pub item_pad_x: i32,
+    /// 编码行与候选行之间的间距（逻辑像素）
+    pub row_gap: i32,
+    /// 每行文字上下留白（逻辑像素）
+    pub row_pad_y: i32,
+    /// 候选窗边框宽度（逻辑像素，0 表示无边框）
+    pub border_width: i32,
     /// 显示桌面悬浮状态图标（本项目扩展键 `ShowFloat`）
     pub show_float: bool,
     /// 显示系统托盘图标（本项目扩展键 `ShowTray`）
@@ -69,6 +83,13 @@ impl Default for Config {
             focus_text: DEFAULT_FOCUS_TEXT,
             code_color: DEFAULT_CODE,
             border: DEFAULT_BORDER,
+            pad_x: 18,
+            pad_y: 14,
+            gap: 18,
+            item_pad_x: 5,
+            row_gap: 8,
+            row_pad_y: 8,
+            border_width: 1,
             show_float: true,
             show_tray: true,
         }
@@ -158,6 +179,41 @@ impl Config {
                     "focuscolor" => cfg.focus_text = parse_color(val, DEFAULT_FOCUS_TEXT),
                     "codecolor" => cfg.code_color = parse_color(val, DEFAULT_CODE),
                     "bordercolor" => cfg.border = parse_color(val, DEFAULT_BORDER),
+                    "padx" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.pad_x = n.clamp(0, 60);
+                        }
+                    }
+                    "pady" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.pad_y = n.clamp(0, 60);
+                        }
+                    }
+                    "gap" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.gap = n.clamp(0, 60);
+                        }
+                    }
+                    "itempadx" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.item_pad_x = n.clamp(0, 30);
+                        }
+                    }
+                    "rowgap" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.row_gap = n.clamp(0, 40);
+                        }
+                    }
+                    "rowpady" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.row_pad_y = n.clamp(0, 40);
+                        }
+                    }
+                    "borderwidth" => {
+                        if let Ok(n) = val.parse::<i32>() {
+                            cfg.border_width = n.clamp(0, 6);
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -215,6 +271,19 @@ impl Config {
                     ("FontSize", self.font_size.to_string()),
                     ("ListNum", self.page_size.to_string()),
                     ("TextFont", self.font_name.clone()),
+                    ("BackgroundColor", format_color(self.bg)),
+                    ("TextColor", format_color(self.text)),
+                    ("FocusBackColor", format_color(self.focus_bg)),
+                    ("FocusColor", format_color(self.focus_text)),
+                    ("CodeColor", format_color(self.code_color)),
+                    ("BorderColor", format_color(self.border)),
+                    ("PadX", self.pad_x.to_string()),
+                    ("PadY", self.pad_y.to_string()),
+                    ("Gap", self.gap.to_string()),
+                    ("ItemPadX", self.item_pad_x.to_string()),
+                    ("RowGap", self.row_gap.to_string()),
+                    ("RowPadY", self.row_pad_y.to_string()),
+                    ("BorderWidth", self.border_width.to_string()),
                 ],
             ),
         ];
@@ -304,6 +373,14 @@ impl Config {
     }
 }
 
+/// Win32 `COLORREF`（0x00BBGGRR）转影子配置的 `RRGGBB` 十六进制。
+pub fn format_color(c: u32) -> String {
+    let r = c & 0xff;
+    let g = (c >> 8) & 0xff;
+    let b = (c >> 16) & 0xff;
+    format!("{r:02X}{g:02X}{b:02X}")
+}
+
 fn bool_ini(b: bool) -> String {
     if b { "1".to_string() } else { "0".to_string() }
 }
@@ -377,6 +454,15 @@ mod tests {
         cfg.wordfrequency = true;
         cfg.show_float = false;
         cfg.show_tray = false;
+        cfg.pad_x = 12;
+        cfg.pad_y = 10;
+        cfg.gap = 14;
+        cfg.item_pad_x = 4;
+        cfg.row_gap = 6;
+        cfg.row_pad_y = 4;
+        cfg.border_width = 2;
+        cfg.bg = 0x0033_2211;
+        cfg.border = 0x0066_5544;
         cfg.save_to(&path).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -409,6 +495,15 @@ mod tests {
         // 未改动的开关保持原值
         assert!(back.learning);
         assert_eq!(back.scheme_key(), "wubi86");
+        assert_eq!(back.pad_x, 12);
+        assert_eq!(back.pad_y, 10);
+        assert_eq!(back.gap, 14);
+        assert_eq!(back.item_pad_x, 4);
+        assert_eq!(back.row_gap, 6);
+        assert_eq!(back.row_pad_y, 4);
+        assert_eq!(back.border_width, 2);
+        assert_eq!(back.bg, 0x0033_2211);
+        assert_eq!(back.border, 0x0066_5544);
         let _ = std::fs::remove_file(&path);
     }
 

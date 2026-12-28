@@ -29,6 +29,8 @@ pub enum CandidateSource {
     Custom,
     /// 符号（`\` 命令）
     Symbol,
+    /// 无法解析或无匹配时的原始输入回退（空格/回车原样上屏）
+    Raw,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,16 @@ pub struct QueryResult {
     pub input: String,
     pub parsed: Option<Parsed>,
     pub candidates: Vec<Candidate>,
+}
+
+fn raw_candidate(input: &str) -> Candidate {
+    Candidate {
+        value: input.to_string(),
+        key: input.to_string(),
+        weight: 0,
+        source: CandidateSource::Raw,
+        rest_letters: 0,
+    }
 }
 
 /// 合并基础词典与用户层后的条目。
@@ -281,6 +293,9 @@ impl Engine {
                     letters,
                 );
             }
+            if out.is_empty() && !normalized.is_empty() {
+                out.push(raw_candidate(&normalized));
+            }
             out.truncate(final_limit);
             result.candidates = out;
             return result;
@@ -435,6 +450,12 @@ impl Engine {
                     out = filtered;
                 }
             }
+        }
+
+        // 无法解析（如中英混输的英文单词）或无匹配时回退为原始输入，
+        // 保证候选窗不消失且空格/回车可原样上屏。
+        if out.is_empty() && !normalized.is_empty() {
+            out.push(raw_candidate(&normalized));
         }
 
         out.truncate(final_limit);
@@ -991,6 +1012,21 @@ mod tests {
         assert_eq!(res.candidates[0].value, "↑");
         // 不存在的符号不产生候选
         assert!(engine.query("\\zzz", 10).candidates.is_empty());
+    }
+
+    #[test]
+    fn raw_fallback_for_unparseable_input() {
+        let engine = test_engine("ru'shi\t如实\t500\n", UserDb::new());
+        // 无法按拼音解析的英文输入（如 rust）回退为原始输入候选，保证候选窗不消失
+        let res = engine.query("rust", 10);
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates[0].value, "rust");
+        assert_eq!(res.candidates[0].source, CandidateSource::Raw);
+        assert_eq!(res.candidates[0].rest_letters, 0);
+        // 能解析的正常输入不受影响
+        let res = engine.query("rushi", 10);
+        assert!(res.candidates.iter().any(|c| c.value == "如实"));
+        assert!(!res.candidates.iter().any(|c| c.source == CandidateSource::Raw));
     }
 
     #[test]
