@@ -14,6 +14,8 @@ pub const DEFAULT_BORDER: u32 = 0x0044_4444;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub scheme: Scheme,
+    /// 当前方案对应的词典文件名（位于 Data 目录）
+    pub dict_file: String,
     pub page_size: usize,
     pub fuzzy: Fuzzy,
     /// 自学习（组词记忆），对应影子 `Learning`
@@ -26,6 +28,10 @@ pub struct Config {
     pub fixedword: bool,
     /// 一次到顶，对应影子 `Tofirst`
     pub tofirst: bool,
+    /// 简繁转换输出，对应影子 `Traditional`
+    pub traditional: bool,
+    /// 辅助码，对应影子 `fuzhuma`
+    pub fuzhuma: bool,
     pub font_name: String,
     pub font_size: i32,
     pub bg: u32,
@@ -40,6 +46,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scheme: Scheme::Pinyin,
+            dict_file: "pinyin.yzd".to_string(),
             page_size: 7,
             fuzzy: Fuzzy::none(),
             learning: true,
@@ -47,6 +54,8 @@ impl Default for Config {
             decfre: false,
             fixedword: false,
             tofirst: false,
+            traditional: false,
+            fuzhuma: false,
             font_name: "Microsoft YaHei UI".to_string(),
             font_size: 20,
             bg: DEFAULT_BG,
@@ -85,10 +94,24 @@ impl Config {
             match section.as_str() {
                 "settings" => match key.as_str() {
                     "inputscheme" => {
-                        cfg.scheme = match val.to_ascii_lowercase().as_str() {
-                            "xhsp" | "xiaohe" | "小鹤" => Scheme::Xiaohe,
-                            _ => Scheme::Pinyin,
-                        };
+                        match val.to_ascii_lowercase().as_str() {
+                            "xhsp" | "xiaohe" | "小鹤" | "小鹤双拼" => {
+                                cfg.scheme = Scheme::Xiaohe;
+                                cfg.dict_file = "pinyin.yzd".to_string();
+                            }
+                            "wubi" | "wubi98" | "五笔" | "五笔98" => {
+                                cfg.scheme = Scheme::Wubi;
+                                cfg.dict_file = "wubi98.yzd".to_string();
+                            }
+                            "wubi86" | "五笔86" => {
+                                cfg.scheme = Scheme::Wubi;
+                                cfg.dict_file = "wubi86.yzd".to_string();
+                            }
+                            _ => {
+                                cfg.scheme = Scheme::Pinyin;
+                                cfg.dict_file = "pinyin.yzd".to_string();
+                            }
+                        }
                     }
                     "mhy" => {
                         if val.chars().any(|c| c == '1') {
@@ -100,6 +123,8 @@ impl Config {
                     "decfre" => cfg.decfre = parse_bool(val),
                     "fixedword" => cfg.fixedword = parse_bool(val),
                     "tofirst" => cfg.tofirst = parse_bool(val),
+                    "traditional" => cfg.traditional = parse_bool(val),
+                    "fuzhuma" => cfg.fuzhuma = parse_bool(val),
                     _ => {}
                 },
                 "guistyle" => match key.as_str() {

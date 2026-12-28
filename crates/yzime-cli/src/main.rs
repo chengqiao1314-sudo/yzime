@@ -4,13 +4,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use yzime_core::{Engine, Fuzzy, Scheme, UserDb};
+use yzime_core::{Engine, Fuzzy, Fzm, PhraseTable, S2t, Scheme, UserDb};
 use yzime_dict::Dict;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut dict_path: Option<PathBuf> = None;
     let mut user_path: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut traditional = false;
     let mut queries: Vec<String> = Vec::new();
     let mut scheme = Scheme::Pinyin;
     let mut fuzzy = false;
@@ -28,6 +30,11 @@ fn main() -> ExitCode {
                 i += 1;
                 user_path = args.get(i).map(PathBuf::from);
             }
+            "--data" => {
+                i += 1;
+                data_dir = args.get(i).map(PathBuf::from);
+            }
+            "--traditional" => traditional = true,
             "--query" | "-q" => {
                 i += 1;
                 if let Some(q) = args.get(i) {
@@ -38,6 +45,7 @@ fn main() -> ExitCode {
                 i += 1;
                 scheme = match args.get(i).map(|s| s.as_str()) {
                     Some("xhsp") | Some("xiaohe") => Scheme::Xiaohe,
+                    Some("wubi") | Some("wubi98") | Some("wubi86") => Scheme::Wubi,
                     _ => Scheme::Pinyin,
                 };
             }
@@ -83,12 +91,21 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|p| UserDb::load(p))
         .unwrap_or_default();
-    let engine = Engine::with_user(
+    let mut engine = Engine::with_user(
         dict,
         user,
         scheme,
         if fuzzy { Fuzzy::common() } else { Fuzzy::none() },
     );
+    let s2t = if let Some(dir) = &data_dir {
+        let customs = PhraseTable::load(&dir.join("customs.txt"));
+        let symbols = PhraseTable::load_symbols(&dir.join("symbol.txt"));
+        let fzm = Fzm::load(&dir.join("@fzm.txt"));
+        engine.set_phrase_tables(customs, symbols, fzm);
+        S2t::load(&dir.join("@s2t.txt"))
+    } else {
+        S2t::default()
+    };
 
     if queries.is_empty() {
         println!(
@@ -116,10 +133,15 @@ fn main() -> ExitCode {
             res.candidates.len()
         );
         for (n, c) in res.candidates.iter().enumerate() {
+            let shown = if traditional && !s2t.is_empty() {
+                s2t.convert(&c.value)
+            } else {
+                c.value.clone()
+            };
             println!(
                 "  {:>2}. {}  [{} w={} {:?}{}]",
                 n + 1,
-                c.value,
+                shown,
                 c.key,
                 c.weight,
                 c.source,
@@ -155,6 +177,6 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "用法: yzime-cli --dict <pinyin.yzd> [--user <user.yzu>] [--scheme pinyin|xhsp] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
+        "用法: yzime-cli --dict <pinyin.yzd|wubi98.yzd> [--user <user.yzu>] [--data <Data目录>] [--traditional] [--scheme pinyin|xhsp|wubi] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
     );
 }

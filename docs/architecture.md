@@ -114,3 +114,20 @@
   `Tofirst` 直接置顶为 `top+1`；`fixedword` 单字不调频；`decfre` 选中多字词时同编码其他词权重 -5。
 - 落盘：主线程只改内存并置脏标记；`WM_TIMER`（1 秒）序列化快照交给后台线程，
   写临时文件后 `rename` 原子替换；退出前同步落盘一次。
+
+## 9. 扩展数据与方案（M2）
+
+| 数据文件（Data 目录） | 格式 | 作用 |
+|---|---|---|
+| `@s2t.txt` | `简=繁[ 备选...]` | 简繁转换（`Traditional=1` 时输出按最长匹配转换） |
+| `@fzm.txt` | `字=码` | 辅助码（`fuzhuma=1`）；单字取全码，2~4 字取每字首码 |
+| `customs.txt` | `key\tvalue[\tcomment]` | 自定义短语，输入精确匹配时置顶显示 |
+| `symbol.txt` | `key\tvalue\tcomment` | 符号表，`\` + 分类码查询（同 key 按 comment 数字降序） |
+| `wubi98.yzd` / `wubi86.yzd` | YZD1 词典 | 五笔方案词典（`Inputscheme=wubi98|wubi86`） |
+
+- 辅助码输入：`拼音\辅助码`（如 `zhongguo\ak`）；多字词按辅助码子序列匹配，单字按前缀匹配；无匹配时回退为不过滤。
+  输入含 `\` 时单次选词也触发自学习判定（对应影子 `Learnfg+InStr(input,"\")>1`）。
+- 符号/命令：中文模式下 `\` + 字母进入符号查询，候选来源 `Symbol`，选中后直接上屏，不参与调频/自学习。
+- 五笔/形码：`Scheme::Wubi` 直接按编码查词典（精确优先，再补编码前缀），不做拼音解析与模糊音。
+- 导出工具 `tools/export_shadow.py` 从影子 `ciku.db`/`ciku_extend.db` 导出 `wubi98.tsv`、`wubi86.tsv`、
+  `customs.txt`、`symbol.txt`，并复制 `@fzm.txt`、`@s2t.txt`。

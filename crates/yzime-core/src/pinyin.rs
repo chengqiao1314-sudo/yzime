@@ -37,6 +37,8 @@ pub enum Scheme {
     Pinyin,
     /// 小鹤双拼
     Xiaohe,
+    /// 形码（五笔等）：按原始编码直接查词，不做拼音解析
+    Wubi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

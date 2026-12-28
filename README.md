@@ -22,6 +22,11 @@
   5 秒内按 `Backspace` 可撤销刚学的词
 - 动态调频（`Wordfrequency=1` 开启）：`decfre` 重码词降频、`fixedword` 字频固定、`Tofirst` 一次到顶
 - 写盘走后台线程 + 临时文件 rename 原子替换，不阻塞输入
+- 简繁转换（`Traditional=1` + `Data/@s2t.txt`）
+- 辅助码（`fuzhuma=1` + `Data/@fzm.txt`）：输入 `拼音\辅助码` 过滤候选，如 `zhongguo\ak` → 中国
+- 自定义短语（`Data/customs.txt`，`key\tvalue[\tcomment]`）与符号命令（`Data/symbol.txt`）：`\` + 分类码，如 `\jt` → 箭头
+- 五笔方案（`Inputscheme=wubi98|wubi86`，词典 `Data/wubi98.yzd` / `wubi86.yzd`）
+- 词库导出工具 `tools/export_shadow.py`（影子 SQLite 表 → 文本/TSV）
 
 后续阶段见 [docs/architecture.md](docs/architecture.md)。
 
@@ -53,6 +58,16 @@ target/release/yzime-cli.exe --dict data/pinyin.yzd --query zg
 target/release/yzime-app.exe
 ```
 
+### 可选：导出影子扩展表与构建五笔词典
+
+```bash
+# 从影子 Data 目录导出 wubi98.tsv / wubi86.tsv / customs.txt / symbol.txt，并复制 @fzm.txt、@s2t.txt
+python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01.23/影子输入法24.01.23/Data" Data
+
+# 构建五笔词典（配合 Yzime.ini 的 Inputscheme=wubi98）
+target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
+```
+
 ## 运行与热键（M1）
 
 - 默认中文模式；`LShift` 单击切换中英；`CapsLock` 开启时字母直通。
@@ -61,6 +76,10 @@ target/release/yzime-app.exe
 - `Ctrl+Alt+F12` 启用/禁用输入法；`Ctrl+Alt+Shift+Q` 退出。
 - 配置读取 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
 - 自学习/调频配置（`[Settings]`）：`Learning`（默认 1）、`Wordfrequency`（默认 0）、`decfre`、`fixedword`、`Tofirst`。
+- 其它配置（`[Settings]`）：`Traditional=1` 开启简繁转换；`fuzhuma=1` 开启辅助码（输入 `拼音\码`）；
+  `Inputscheme=pinyin|xhsp|wubi98|wubi86` 切换方案。
+- 自定义短语与符号：`Data/customs.txt` 每行 `key\tvalue`；`Data/symbol.txt` 每行 `key\tvalue\tcomment`（可用 `tools/export_shadow.py` 导出）；
+  中文模式下输入 `\` + 分类码（如 `\jt`、`\fh`）显示符号，`Space`/数字选择。
 - 自动化测试可设环境变量 `YZIME_TEST_INJECTED=1` 让钩子接受注入按键（正常使用不要设置）。
 
 ## M1 验证结果

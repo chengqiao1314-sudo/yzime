@@ -8,6 +8,8 @@ use std::collections::HashSet;
 
 use yzime_dict::Dict;
 
+use crate::fzm::Fzm;
+use crate::phrase::PhraseTable;
 use crate::pinyin::{
     expand_fuzzy_keys, jianpin_of_letters, parse_full, parse_shuangpin, Fuzzy, Parsed, Scheme,
 };
@@ -23,6 +25,10 @@ pub enum CandidateSource {
     Jianpin,
     /// 单字回退
     Single,
+    /// 自定义短语
+    Custom,
+    /// 符号（`\` 命令）
+    Symbol,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +69,9 @@ pub struct Engine {
     user: UserDb,
     scheme: Scheme,
     fuzzy: Fuzzy,
+    customs: PhraseTable,
+    symbols: PhraseTable,
+    fzm: Fzm,
     max_candidates: usize,
 }
 
@@ -77,8 +86,30 @@ impl Engine {
             user,
             scheme,
             fuzzy,
+            customs: PhraseTable::default(),
+            symbols: PhraseTable::default(),
+            fzm: Fzm::default(),
             max_candidates: 200,
         }
+    }
+
+    /// 挂载自定义短语、符号表与辅助码表。
+    pub fn set_phrase_tables(&mut self, customs: PhraseTable, symbols: PhraseTable, fzm: Fzm) {
+        self.customs = customs;
+        self.symbols = symbols;
+        self.fzm = fzm;
+    }
+
+    pub fn customs(&self) -> &PhraseTable {
+        &self.customs
+    }
+
+    pub fn symbols(&self) -> &PhraseTable {
+        &self.symbols
+    }
+
+    pub fn fzm(&self) -> &Fzm {
+        &self.fzm
     }
 
     pub fn dict(&self) -> &Dict {
@@ -111,7 +142,55 @@ impl Engine {
 
     pub fn query(&self, input: &str, limit: usize) -> QueryResult {
         let limit = limit.min(self.max_candidates).max(1);
-        let normalized = normalize_input(input);
+        let raw = input.trim();
+
+        // `\` 符号/魔法字符串查询
+        if let Some(rest) = raw.strip_prefix('\\') {
+            let mut result = QueryResult {
+                input: raw.to_string(),
+                parsed: None,
+                candidates: Vec::new(),
+            };
+            let prefix: String = rest
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !prefix.is_empty() && !self.symbols.is_empty() {
+                let mut seen: HashSet<String> = HashSet::new();
+                for (i, (key, e)) in self.symbols.symbol_lookup(&prefix).into_iter().enumerate() {
+                    if e.value.is_empty() || !seen.insert(e.value.clone()) {
+                        continue;
+                    }
+                    result.candidates.push(Candidate {
+                        value: e.value,
+                        key: format!("\\{}", key),
+                        weight: (1_000_000usize.saturating_sub(i)) as u32,
+                        source: CandidateSource::Symbol,
+                        rest_letters: 0,
+                    });
+                    if result.candidates.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return result;
+        }
+
+        // 辅助码：`拼音\辅助码`（仅拼音方案）
+        let (core_input, fzm_query) = if self.scheme == Scheme::Wubi {
+            (raw, None)
+        } else {
+            split_fzm(raw)
+        };
+        let fzm_active = fzm_query.is_some() && !self.fzm.is_empty();
+        let final_limit = limit;
+        let limit = if fzm_active {
+            (limit * 4).min(self.max_candidates)
+        } else {
+            limit
+        };
+        let normalized = normalize_input(core_input);
         let mut result = QueryResult {
             input: normalized.clone(),
             parsed: None,
@@ -124,6 +203,7 @@ impl Engine {
         let parsed = match self.scheme {
             Scheme::Pinyin => parse_full(&normalized),
             Scheme::Xiaohe => parse_shuangpin(&normalized),
+            Scheme::Wubi => None,
         };
         result.parsed = parsed.clone();
 
@@ -133,6 +213,51 @@ impl Engine {
             .count();
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<Candidate> = Vec::new();
+
+        // 自定义短语：精确匹配原始输入，置于候选最前
+        let customs_key = raw.to_ascii_lowercase();
+        for e in self.customs.exact(&customs_key) {
+            if e.value.is_empty() || !seen.insert(e.value.clone()) {
+                continue;
+            }
+            out.push(Candidate {
+                value: e.value.clone(),
+                key: customs_key.clone(),
+                weight: 1_000_000,
+                source: CandidateSource::Custom,
+                rest_letters: 0,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+
+        // 形码方案：精确编码优先，再补编码前缀（更长词）
+        if self.scheme == Scheme::Wubi {
+            let code: String = normalized
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .collect();
+            if !code.is_empty() {
+                for e in self.exact_entries(&code, limit) {
+                    self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, 0);
+                }
+                self.add_prefix_merged(
+                    &mut out,
+                    &mut seen,
+                    &code,
+                    limit * 2,
+                    false,
+                    true,
+                    None,
+                    "",
+                    letters,
+                );
+            }
+            out.truncate(final_limit);
+            result.candidates = out;
+            return result;
+        }
 
         if let Some(p) = &parsed {
             let key = p.key_prefix();
@@ -266,7 +391,26 @@ impl Engine {
             }
         }
 
-        out.truncate(limit);
+        // 辅助码过滤：无匹配时回退为不过滤（与影子一致）
+        if fzm_active {
+            if let Some(q) = &fzm_query {
+                let filtered: Vec<Candidate> = out
+                    .iter()
+                    .filter(|c| {
+                        !matches!(
+                            c.source,
+                            CandidateSource::Custom | CandidateSource::Symbol
+                        ) && self.fzm.matches(&c.value, q)
+                    })
+                    .cloned()
+                    .collect();
+                if !filtered.is_empty() {
+                    out = filtered;
+                }
+            }
+        }
+
+        out.truncate(final_limit);
         result.candidates = out;
         result
     }
@@ -611,6 +755,19 @@ fn syllable_count(key: &str) -> usize {
     key.bytes().filter(|&b| b == b'\'').count() + 1
 }
 
+/// 拆分 `拼音\辅助码`：`\` 左侧为拼音输入，右侧（纯字母）为辅助码。
+fn split_fzm(raw: &str) -> (&str, Option<String>) {
+    if let Some((left, right)) = raw.rsplit_once('\\') {
+        if !left.is_empty() && !right.is_empty() && right.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return (left, Some(right.to_ascii_lowercase()));
+        }
+        if !left.is_empty() && right.is_empty() {
+            return (left, None);
+        }
+    }
+    (raw, None)
+}
+
 /// 候选编码是完整编码的音节边界前缀时，返回剩余字母数；否则为 0。
 fn rest_letters_for(full_key: &str, letters: usize, cand_key: &str) -> usize {
     if cand_key.len() < full_key.len()
@@ -782,6 +939,82 @@ mod tests {
         let mut engine4 = test_engine("nihao\t你好\t700\n", UserDb::new());
         engine4.adjust_frequency("nihao", "你好", opts);
         assert_eq!(engine4.user().get("nihao", "你好"), Some(701));
+    }
+
+    #[test]
+    fn customs_and_symbols() {
+        let mut engine = test_engine("zhong'guo\t中国\t500\nzhong\t中\t100\n", UserDb::new());
+        engine.set_phrase_tables(
+            PhraseTable::from_text("sfz\t身份证\nsfz\t身份证号\t001\n"),
+            PhraseTable::from_symbol_text("fh\t※\t1\nfh\t→\t9\njt\t↑\t5\n"),
+            Fzm::default(),
+        );
+        // 自定义短语置顶
+        let res = engine.query("sfz", 10);
+        assert_eq!(res.candidates[0].value, "身份证");
+        assert_eq!(res.candidates[0].source, CandidateSource::Custom);
+        assert_eq!(res.candidates[1].value, "身份证号");
+        // 符号命令：精确 key 与前缀
+        let res = engine.query("\\fh", 10);
+        assert_eq!(res.candidates[0].value, "→");
+        assert_eq!(res.candidates[0].source, CandidateSource::Symbol);
+        let res = engine.query("\\jt", 10);
+        assert_eq!(res.candidates[0].value, "↑");
+        let res = engine.query("\\j", 10);
+        assert_eq!(res.candidates[0].value, "↑");
+        // 不存在的符号不产生候选
+        assert!(engine.query("\\zzz", 10).candidates.is_empty());
+    }
+
+    #[test]
+    fn fzm_filter() {
+        let mut engine = test_engine(
+            "zhong'guo\t中国\t500\nzhong'guo\t中过\t400\n",
+            UserDb::new(),
+        );
+        engine.set_phrase_tables(
+            PhraseTable::default(),
+            PhraseTable::default(),
+            Fzm::from_text("中=ek\n国=guo\n过=tu\n"),
+        );
+        let res = engine.query("zhongguo\\eg", 10);
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates[0].value, "中国");
+        // 单字前缀匹配
+        let res = engine.query("zhongguo\\e", 10);
+        assert!(res.candidates.iter().any(|c| c.value == "中国"));
+        // 另一个词：中过 = e+t
+        let res = engine.query("zhongguo\\et", 10);
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates[0].value, "中过");
+        // 无匹配时回退为不过滤
+        let res = engine.query("zhongguo\\zz", 10);
+        assert_eq!(res.candidates.len(), 2);
+    }
+
+    #[test]
+    fn wubi_scheme() {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!(
+            "yzime_wubi_test_{}_{}.yzd",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        yzime_dict::build_from_tsv(
+            Cursor::new("khkh\t跳跃\t23\nkhkh\t跟踪\t22\nkhk\t跳\t10\n"),
+            &tmp,
+        )
+        .unwrap();
+        let dict = Dict::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let engine = Engine::new(dict, Scheme::Wubi, Fuzzy::none());
+        let res = engine.query("khkh", 10);
+        assert_eq!(res.candidates[0].value, "跳跃");
+        assert_eq!(res.candidates[1].value, "跟踪");
+        let res = engine.query("khk", 10);
+        assert_eq!(res.candidates[0].value, "跳");
+        assert!(res.candidates.iter().any(|c| c.value == "跳跃"));
+        assert!(res.parsed.is_none());
     }
 
     #[test]

@@ -27,7 +27,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
 use view::{wide, CandView};
-use yzime_core::{AsyncSaver, Candidate, Engine, FreqOptions, UserDb};
+use yzime_core::{
+    AsyncSaver, Candidate, CandidateSource, Engine, FreqOptions, Fzm, PhraseTable, S2t, Scheme,
+    UserDb,
+};
 use yzime_dict::Dict;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
@@ -60,6 +63,8 @@ struct LearnState {
     keys: Vec<String>,
     value: String,
     count: usize,
+    /// 本次输入是否含 `\`（辅助码/命令），含 `\` 时单次选词也学习
+    saw_backslash: bool,
     undo: Option<UndoEntry>,
 }
 
@@ -75,7 +80,8 @@ impl LearnState {
         let count = std::mem::take(&mut self.count);
         let keys = std::mem::take(&mut self.keys);
         let value = std::mem::take(&mut self.value);
-        if !learning || count <= 1 || keys.is_empty() || value.is_empty() {
+        let saw_backslash = std::mem::take(&mut self.saw_backslash);
+        if !learning || keys.is_empty() || value.is_empty() || !(count > 1 || saw_backslash) {
             return None;
         }
         if value.chars().count() >= 9 {
@@ -99,6 +105,7 @@ impl LearnState {
         self.keys.clear();
         self.value.clear();
         self.count = 0;
+        self.saw_backslash = false;
     }
 
     fn push(&mut self, key: &str, value: &str) {
@@ -111,6 +118,7 @@ impl LearnState {
 struct AppState {
     engine: Engine,
     cfg: Config,
+    s2t: S2t,
     chinese: bool,
     enabled: bool,
     composing: bool,
@@ -164,6 +172,22 @@ impl AppState {
         let cand = self.candidates[idx.min(self.candidates.len() - 1)].clone();
         let text = cand.value.clone();
 
+        // 自定义短语 / 符号：直接上屏，不参与调频与自学习
+        if matches!(
+            cand.source,
+            CandidateSource::Custom | CandidateSource::Symbol
+        ) {
+            self.learn.abort();
+            self.clear();
+            self.dirty = true;
+            return Some(text);
+        }
+
+        // 含 `\`（辅助码）时单次选词也触发学习
+        if self.input.contains('\\') {
+            self.learn.saw_backslash = true;
+        }
+
         // 动态调频（Wordfrequency）
         if self.cfg.wordfrequency {
             let opts = FreqOptions {
@@ -175,8 +199,11 @@ impl AppState {
             self.sync_user_dirty();
         }
 
-        // 记录本次会话的选词（组词自学习）
-        self.learn.push(&cand.key, &cand.value);
+        // 记录本次会话的选词（组词自学习，仅拼音类方案）
+        let learnable = matches!(self.engine.scheme(), Scheme::Pinyin | Scheme::Xiaohe);
+        if learnable {
+            self.learn.push(&cand.key, &cand.value);
+        }
 
         if cand.rest_letters > 0 {
             let remaining = remaining_input(&self.input, cand.rest_letters);
@@ -189,7 +216,7 @@ impl AppState {
         }
 
         // 编码全部消耗：结束会话，满足条件则学习新词
-        if self.cfg.learning && self.learn.count > 1 {
+        if learnable && self.cfg.learning && (self.learn.count > 1 || self.learn.saw_backslash) {
             if self.learn.finish(self.cfg.learning, &mut self.engine).is_some() {
                 self.sync_user_dirty();
             }
@@ -295,6 +322,13 @@ impl AppState {
                 if down {
                     let c = (b'a' + (vk - 0x41) as u8) as char;
                     self.push_event(KeyEvent::Char(c));
+                }
+                true
+            }
+            v if v == VK_OEM_5 as u32 => {
+                // 反斜杠：辅助码分隔 / `\` 符号命令
+                if down {
+                    self.push_event(KeyEvent::Char('\\'));
                 }
                 true
             }
@@ -660,7 +694,14 @@ fn process_events() {
             st.handle_event(ev)
         });
         if let Some(text) = action {
-            send_unicode(&text);
+            let out = STATE.with(|s| {
+                let b = s.borrow();
+                match b.as_ref() {
+                    Some(st) if st.cfg.traditional && !st.s2t.is_empty() => st.s2t.convert(&text),
+                    _ => text,
+                }
+            });
+            send_unicode(&out);
         }
         let dirty = STATE.with(|s| {
             let mut b = s.borrow_mut();
@@ -689,7 +730,15 @@ fn refresh_view() {
         let end = (start + ps).min(st.candidates.len());
         let items: Vec<String> = (start..end)
             .enumerate()
-            .map(|(i, idx)| format!("{}.{}", i + 1, st.candidates[idx].value))
+            .map(|(i, idx)| {
+                let v = &st.candidates[idx].value;
+                let shown = if st.cfg.traditional && !st.s2t.is_empty() {
+                    st.s2t.convert(v)
+                } else {
+                    v.clone()
+                };
+                format!("{}.{}", i + 1, shown)
+            })
             .collect();
         let sel = st.selected.min(items.len().saturating_sub(1));
         (st.input.clone(), items, sel)
@@ -769,9 +818,12 @@ fn find_data_dir() -> Option<PathBuf> {
         candidates.push(cwd.join("Data"));
         candidates.push(cwd.join("data"));
     }
-    candidates
-        .into_iter()
-        .find(|d| d.join("pinyin.yzd").is_file())
+    candidates.into_iter().find(|d| {
+        d.join("Yzime.ini").is_file()
+            || d.join("pinyin.yzd").is_file()
+            || d.join("wubi98.yzd").is_file()
+            || d.join("wubi86.yzd").is_file()
+    })
 }
 
 fn main() {
@@ -791,7 +843,7 @@ fn main() {
 
     let Some(data_dir) = find_data_dir() else {
         unsafe {
-            let msg = wide("未找到 Data\\pinyin.yzd。\n请先运行 yzdict 将影子词库转换为 pinyin.yzd 并放入 Data 目录。");
+            let msg = wide("未找到 Data 目录（需包含 Yzime.ini 或词典 .yzd）。\n请先运行 yzdict 构建词典并放入 Data 目录。");
             let title = wide("Yzime Native");
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -803,12 +855,12 @@ fn main() {
         return;
     };
     let cfg = Config::load(&data_dir.join("Yzime.ini"));
-    let dict_path = data_dir.join("pinyin.yzd");
+    let dict_path = data_dir.join(&cfg.dict_file);
     let dict = match Dict::open(&dict_path) {
         Ok(d) => d,
         Err(e) => {
             unsafe {
-                let msg = wide(&format!("加载词典失败: {e}"));
+                let msg = wide(&format!("加载词典 {} 失败: {e}", cfg.dict_file));
                 let title = wide("Yzime Native");
                 MessageBoxW(
                     std::ptr::null_mut(),
@@ -822,7 +874,20 @@ fn main() {
     };
     let user_path = data_dir.join("user.yzu");
     let user = UserDb::load(&user_path);
-    let engine = Engine::with_user(dict, user, cfg.scheme, cfg.fuzzy);
+    let mut engine = Engine::with_user(dict, user, cfg.scheme, cfg.fuzzy);
+    let customs = PhraseTable::load(&data_dir.join("customs.txt"));
+    let symbols = PhraseTable::load_symbols(&data_dir.join("symbol.txt"));
+    let fzm = if cfg.fuzhuma {
+        Fzm::load(&data_dir.join("@fzm.txt"))
+    } else {
+        Fzm::default()
+    };
+    engine.set_phrase_tables(customs, symbols, fzm);
+    let s2t = if cfg.traditional {
+        S2t::load(&data_dir.join("@s2t.txt"))
+    } else {
+        S2t::default()
+    };
 
     // 创建候选窗与宿主窗口
     if !CandView::create(&cfg) {
@@ -870,6 +935,7 @@ fn main() {
         *s.borrow_mut() = Some(AppState {
             engine,
             cfg,
+            s2t,
             chinese: true,
             enabled: true,
             composing: false,
