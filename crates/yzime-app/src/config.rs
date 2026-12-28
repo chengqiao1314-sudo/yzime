@@ -1,5 +1,6 @@
-//! 配置读取：兼容影子 `Data/Yzime.ini` 的基础键。
+//! 配置读写：兼容影子 `Data/Yzime.ini` 的基础键。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use yzime_core::{Fuzzy, Scheme};
@@ -40,6 +41,10 @@ pub struct Config {
     pub focus_text: u32,
     pub code_color: u32,
     pub border: u32,
+    /// 显示桌面悬浮状态图标（本项目扩展键 `ShowFloat`）
+    pub show_float: bool,
+    /// 显示系统托盘图标（本项目扩展键 `ShowTray`）
+    pub show_tray: bool,
 }
 
 impl Default for Config {
@@ -64,6 +69,8 @@ impl Default for Config {
             focus_text: DEFAULT_FOCUS_TEXT,
             code_color: DEFAULT_CODE,
             border: DEFAULT_BORDER,
+            show_float: true,
+            show_tray: true,
         }
     }
 }
@@ -125,6 +132,8 @@ impl Config {
                     "tofirst" => cfg.tofirst = parse_bool(val),
                     "traditional" => cfg.traditional = parse_bool(val),
                     "fuzhuma" => cfg.fuzhuma = parse_bool(val),
+                    "showfloat" => cfg.show_float = parse_bool(val),
+                    "showtray" => cfg.show_tray = parse_bool(val),
                     _ => {}
                 },
                 "guistyle" => match key.as_str() {
@@ -156,6 +165,147 @@ impl Config {
         }
         cfg
     }
+
+    /// 当前方案在 `Yzime.ini` 的 `Inputscheme` 取值。
+    pub fn scheme_key(&self) -> &'static str {
+        match self.scheme {
+            Scheme::Pinyin => "pinyin",
+            Scheme::Xiaohe => "xhsp",
+            Scheme::Wubi => {
+                if self.dict_file.eq_ignore_ascii_case("wubi86.yzd") {
+                    "wubi86"
+                } else {
+                    "wubi98"
+                }
+            }
+        }
+    }
+
+    /// 写回 `Data/Yzime.ini`：保留文件中的其它段落、键与注释，只就地更新（或补写）本程序管理的键。
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let had_bom = raw.starts_with('\u{feff}');
+        let original = raw.trim_start_matches('\u{feff}');
+        let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        let mhy = if self.fuzzy.any() {
+            "1111111111"
+        } else {
+            "0000000000"
+        };
+        let updates: [(&str, Vec<(&str, String)>); 2] = [
+            (
+                "Settings",
+                vec![
+                    ("Inputscheme", self.scheme_key().to_string()),
+                    ("Traditional", bool_ini(self.traditional)),
+                    ("fuzhuma", bool_ini(self.fuzhuma)),
+                    ("mhy", mhy.to_string()),
+                    ("Learning", bool_ini(self.learning)),
+                    ("Wordfrequency", bool_ini(self.wordfrequency)),
+                    ("decfre", bool_ini(self.decfre)),
+                    ("fixedword", bool_ini(self.fixedword)),
+                    ("Tofirst", bool_ini(self.tofirst)),
+                    ("ShowFloat", bool_ini(self.show_float)),
+                    ("ShowTray", bool_ini(self.show_tray)),
+                ],
+            ),
+            (
+                "GuiStyle",
+                vec![
+                    ("FontSize", self.font_size.to_string()),
+                    ("ListNum", self.page_size.to_string()),
+                    ("TextFont", self.font_name.clone()),
+                ],
+            ),
+        ];
+
+        let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut section = String::new();
+        for line in lines.iter_mut() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+                continue;
+            }
+            let Some((k, _)) = t.split_once('=') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            for (sec, kv) in &updates {
+                if section == sec.to_ascii_lowercase() {
+                    if let Some((canon, val)) = kv.iter().find(|(ck, _)| ck.to_ascii_lowercase() == key)
+                    {
+                        *line = format!("{canon}={val}");
+                        seen.insert((section.clone(), key.clone()));
+                    }
+                }
+            }
+        }
+
+        // 补写文件中缺失的键（写入已有段落末尾；段落不存在则追加）。
+        for (sec, kv) in &updates {
+            let sec_lower = sec.to_ascii_lowercase();
+            let missing: Vec<&(&str, String)> = kv
+                .iter()
+                .filter(|(k, _)| !seen.contains(&(sec_lower.clone(), k.to_ascii_lowercase())))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let header_idx = lines.iter().position(|l| {
+                let t = l.trim();
+                t.starts_with('[')
+                    && t.ends_with(']')
+                    && t[1..t.len() - 1].trim().to_ascii_lowercase() == sec_lower
+            });
+            match header_idx {
+                Some(h) => {
+                    let mut end = lines[h + 1..]
+                        .iter()
+                        .position(|l| {
+                            let t = l.trim();
+                            t.starts_with('[') && t.ends_with(']')
+                        })
+                        .map(|p| h + 1 + p)
+                        .unwrap_or(lines.len());
+                    while end > h + 1 && lines[end - 1].trim().is_empty() {
+                        end -= 1;
+                    }
+                    let insert: Vec<String> =
+                        missing.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    lines.splice(end..end, insert);
+                }
+                None => {
+                    if !lines.is_empty()
+                        && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true)
+                    {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("[{sec}]"));
+                    for (k, v) in missing {
+                        lines.push(format!("{k}={v}"));
+                    }
+                }
+            }
+        }
+
+        let mut out = lines.join(newline);
+        if !out.is_empty() {
+            out.push_str(newline);
+        }
+        if had_bom {
+            out.insert(0, '\u{feff}');
+        }
+        std::fs::write(path, out)
+    }
+}
+
+fn bool_ini(b: bool) -> String {
+    if b { "1".to_string() } else { "0".to_string() }
 }
 
 fn parse_bool(s: &str) -> bool {
@@ -182,4 +332,100 @@ fn parse_color(s: &str, default: u32) -> u32 {
         }
     }
     default
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_path() -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "yzime_cfg_test_{}_{}.ini",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        p
+    }
+
+    #[test]
+    fn defaults_show_icons() {
+        let cfg = Config::default();
+        assert!(cfg.show_float);
+        assert!(cfg.show_tray);
+        assert_eq!(cfg.scheme_key(), "pinyin");
+    }
+
+    #[test]
+    fn save_updates_in_place_and_preserves_others() {
+        let path = tmp_path();
+        let src = "[DBFile]\r\nmain=Data\\ciku.db\r\n\r\n[GuiStyle]\r\nFontSize=20\r\nTextFont=Microsoft YaHei UI\r\nUnknownKey=abc\r\n\r\n[Settings]\r\nInputscheme=pinyin\r\nLearning=1\r\nCustom=keep\r\n";
+        std::fs::write(&path, src).unwrap();
+        let mut cfg = Config::load(&path);
+        cfg.scheme = Scheme::Wubi;
+        cfg.dict_file = "wubi86.yzd".into();
+        cfg.font_size = 26;
+        cfg.page_size = 5;
+        cfg.font_name = "SimSun".into();
+        cfg.traditional = true;
+        cfg.fuzhuma = true;
+        cfg.fuzzy = Fuzzy::common();
+        cfg.wordfrequency = true;
+        cfg.show_float = false;
+        cfg.show_tray = false;
+        cfg.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("main=Data\\ciku.db"));
+        assert!(text.contains("UnknownKey=abc"));
+        assert!(text.contains("Custom=keep"));
+        assert!(text.contains("[DBFile]"));
+        // 保留原换行风格
+        assert!(text.contains("\r\n"));
+        // 已存在的键不重复追加
+        assert_eq!(text.matches("Inputscheme=").count(), 1);
+        assert_eq!(text.matches("FontSize=").count(), 1);
+        // 原本缺失的键被补写
+        assert!(text.contains("ListNum=5"));
+        assert!(text.contains("ShowFloat=0"));
+        assert!(text.contains("ShowTray=0"));
+
+        let back = Config::load(&path);
+        assert_eq!(back.scheme, Scheme::Wubi);
+        assert_eq!(back.dict_file, "wubi86.yzd");
+        assert_eq!(back.font_size, 26);
+        assert_eq!(back.page_size, 5);
+        assert_eq!(back.font_name, "SimSun");
+        assert!(back.traditional);
+        assert!(back.fuzhuma);
+        assert!(back.fuzzy.any());
+        assert!(back.wordfrequency);
+        assert!(!back.show_float);
+        assert!(!back.show_tray);
+        // 未改动的开关保持原值
+        assert!(back.learning);
+        assert_eq!(back.scheme_key(), "wubi86");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_creates_sections_when_missing() {
+        let path = tmp_path();
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = Config::default();
+        cfg.scheme = Scheme::Xiaohe;
+        cfg.show_float = false;
+        cfg.save_to(&path).unwrap();
+        let back = Config::load(&path);
+        assert_eq!(back.scheme, Scheme::Xiaohe);
+        assert_eq!(back.dict_file, "pinyin.yzd");
+        assert!(!back.show_float);
+        assert!(back.show_tray);
+        assert_eq!(back.scheme_key(), "xhsp");
+        let _ = std::fs::remove_file(&path);
+    }
 }

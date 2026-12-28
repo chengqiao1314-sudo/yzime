@@ -91,7 +91,7 @@
 - **M1（当前）**：绿色模式核心（钩子、全拼/小鹤双拼、简拼、模糊音、候选窗、SendInput、yzd 词典、CLI）。
 - **M2**：形码/五笔、辅助码 `@fzm`、简繁 `@s2t`、自定义短语/魔法字符串、自学习与调频（异步 WAL）、词库管理工具、皮肤。
 - **M3**：TSF 文本服务（可选增强模式）、UIAccess、剪贴板回退、更好的兼容性矩阵（管理员窗口/Electron/终端/远程桌面）。
-- **M4**：插件、超级命令、多方案切换 UI、配置界面。
+- **M4**：插件、超级命令、多方案切换 UI、词库管理界面。
 
 ## 7. 技术选型
 
@@ -139,3 +139,20 @@
   悬浮图标支持按住拖动。钩子回调中只置 `tray_dirty` 标记并 `PostMessage` 唤醒主循环，图标更新在主线程完成。
 - 候选窗行高取 `GetTextMetricsW` 的 `tmHeight + tmExternalLeading`（而非仅由字号换算的字符高度），
   拼音行、候选行与高亮背景均按实际行高布局，避免大字号（如 `FontSize=20`）时底部被截断。
+  候选窗另有外边距（左右 18、上下 14 逻辑像素）、行内留白与高亮块左右内边距，避免文字贴边。
+
+## 11. 常用设置面板与热重载
+
+- 入口：悬浮状态图标 / 托盘图标右键菜单「设置…」。
+- 实现（`settings.rs`）：原生 Win32 控件窗口（`COMBOBOX` 方案、`EDIT` 字体/字号/候选数、`BUTTON` 复选开关、保存/取消）。
+  焦点在设置窗口内时键盘钩子直接放行按键，避免编辑字体名等输入被截获；打开设置前结束当前输入会话并隐藏候选窗。
+- 可调项：输入方案（全拼/小鹤双拼/五笔 98/五笔 86）、候选字体、候选字号（10–48）、每页候选数（1–9）、
+  简繁转换、辅助码、模糊音、自学习、动态调频、重码词降频、字频固定、一次到顶、显示悬浮图标、显示托盘图标。
+- 保存（`Config::save_to`）：读取现有 `Data/Yzime.ini`，保留其它段落、键与注释，就地更新本程序管理的键
+  （`[Settings]`：`Inputscheme`/`Traditional`/`fuzhuma`/`mhy`/`Learning`/`Wordfrequency`/`decfre`/`fixedword`/`Tofirst`/`ShowFloat`/`ShowTray`；
+  `[GuiStyle]`：`FontSize`/`ListNum`/`TextFont`），缺失的键补写到对应段落末尾，保留 BOM 与换行风格。
+- 热重载（`apply_settings`）：
+  - 方案/词典变化：先 `Dict::open` 校验新词典，失败则弹提示且不保存；成功后 `Engine::replace_dict` 切换（保留用户层）。
+  - 模糊音：`Engine::set_fuzzy`；辅助码：`Engine::set_fzm`（按 `fuzhuma` 加载或清空 `@fzm.txt`）；简繁：按 `Traditional` 加载或清空 `@s2t.txt`。
+  - 字体/字号/配色变化：`CandView::recreate` 重建候选窗与字体/画刷。
+  - `ShowFloat`/`ShowTray`：动态创建或销毁悬浮窗/托盘图标，状态颜色沿用当前中/英/停用状态。

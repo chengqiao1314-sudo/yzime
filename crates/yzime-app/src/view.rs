@@ -204,6 +204,14 @@ impl CandView {
         }
     }
 
+    /// 重建候选窗（字体/字号/配色变化后热重载）。
+    pub fn recreate(cfg: &Config) -> bool {
+        VIEW.with(|v| {
+            *v.borrow_mut() = None;
+        });
+        Self::create(cfg)
+    }
+
     pub fn hwnd() -> Option<HWND> {
         VIEW.with(|v| v.borrow().as_ref().map(|x| x.hwnd))
     }

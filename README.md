@@ -26,6 +26,8 @@
 - 辅助码（`fuzhuma=1` + `Data/@fzm.txt`）：输入 `拼音\辅助码` 过滤候选，如 `zhongguo\ak` → 中国
 - 自定义短语（`Data/customs.txt`，`key\tvalue[\tcomment]`）与符号命令（`Data/symbol.txt`）：`\` + 分类码，如 `\jt` → 箭头
 - 五笔方案（`Inputscheme=wubi98|wubi86`，词典 `Data/wubi98.yzd` / `wubi86.yzd`）
+- 常用设置面板（悬浮/托盘右键「设置…」）：方案、候选字体/字号、每页候选数、简繁/辅助码/模糊音、
+  自学习/动态调频/重码降频/字频固定/一次到顶、悬浮与托盘图标显隐；保存写回 `Data/Yzime.ini` 并热重载（无需重启）
 - 词库导出工具 `tools/export_shadow.py`（影子 SQLite 表 → 文本/TSV）
 
 后续阶段见 [docs/architecture.md](docs/architecture.md)。
@@ -75,10 +77,13 @@ target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
 - 中文标点：`,` `。` 等常用标点自动全角。
 - `Ctrl+Alt+F12` 启用/禁用输入法；`Ctrl+Alt+Shift+Q` 退出。
 - 状态提示与操作入口：
-  - 桌面右下角有**悬浮状态图标**（绿=中文、蓝=英文、灰=停用），左键点击切换中/英，右键菜单可切换中英、启用/停用、退出；按住可拖动位置。
+  - 桌面右下角有**悬浮状态图标**（绿=中文、蓝=英文、灰=停用），左键点击切换中/英，右键菜单可切换中英、启用/停用、打开「设置…」、退出；按住可拖动位置。
   - 系统托盘也有同款状态图标（Windows 11 若被折叠在 `^` 内，可拖到任务栏常显），交互与悬浮图标一致。
   - 启动时会弹出一次气泡提示；悬浮/托盘图标均为 `WS_EX_NOACTIVATE`，点击不会抢走当前输入框焦点。
-- 配置读取 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
+- 配置读写 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp|wubi98|wubi86`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
+  - 悬浮/托盘右键「设置…」打开常用设置面板，保存时就地写回 `Yzime.ini`（保留其它段落、键与注释），并热重载：
+    字号/字体/配色重建候选窗，方案切换重新加载词典（保留用户层），简繁/辅助码/模糊音/各调频开关立即生效，状态图标按 `ShowFloat`/`ShowTray` 显隐。
+  - `ShowFloat=1` / `ShowTray=1`（`[Settings]`，默认开启）控制悬浮状态图标与托盘图标是否显示。
 - 自学习/调频配置（`[Settings]`）：`Learning`（默认 1）、`Wordfrequency`（默认 0）、`decfre`、`fixedword`、`Tofirst`。
 - 其它配置（`[Settings]`）：`Traditional=1` 开启简繁转换；`fuzhuma=1` 开启辅助码（输入 `拼音\码`）；
   `Inputscheme=pinyin|xhsp|wubi98|wubi86` 切换方案。

@@ -9,6 +9,7 @@
 
 mod config;
 mod float;
+mod settings;
 mod tray;
 mod view;
 
@@ -30,8 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use config::Config;
 use view::{wide, CandView};
 use yzime_core::{
-    AsyncSaver, Candidate, CandidateSource, Engine, FreqOptions, Fzm, PhraseTable, S2t, Scheme,
-    UserDb,
+    AsyncSaver, Candidate, CandidateSource, Engine, FreqOptions, Fuzzy, Fzm, PhraseTable, S2t,
+    Scheme, UserDb,
 };
 use yzime_dict::Dict;
 
@@ -139,6 +140,12 @@ struct AppState {
     user_dirty: bool,
     /// 状态变化后待刷新托盘图标（钩子回调中只置标记，主线程再更新）
     tray_dirty: bool,
+    /// Data 目录（配置与扩展数据）
+    data_dir: PathBuf,
+    /// 托盘图标当前是否已添加
+    tray_added: bool,
+    /// 悬浮图标当前是否已创建
+    float_added: bool,
 }
 
 thread_local! {
@@ -200,8 +207,12 @@ impl AppState {
     fn sync_tray(&mut self) {
         if self.tray_dirty {
             self.tray_dirty = false;
-            tray::update(self.host, self.chinese, self.enabled);
-            float::update(self.chinese, self.enabled);
+            if self.tray_added {
+                tray::update(self.host, self.chinese, self.enabled);
+            }
+            if self.float_added {
+                float::update(self.chinese, self.enabled);
+            }
         }
     }
 
@@ -300,6 +311,10 @@ impl AppState {
 
     /// 在钩子回调中调用：决定是否吞掉按键，并只做入队。
     fn on_hook_key(&mut self, vk: u32, down: bool) -> bool {
+        // 焦点在设置窗口内时放行所有按键，避免编辑字体名等输入被钩子截获
+        if settings::owns_foreground() {
+            return false;
+        }
         let ctrl = key_down(VK_CONTROL as i32);
         let alt = key_down(VK_MENU as i32);
         let win = key_down(VK_LWIN as i32) || key_down(VK_RWIN as i32);
@@ -738,6 +753,10 @@ fn show_status_menu(hwnd: HWND) {
     let Some(cmd) = tray::show_menu(hwnd, chinese, enabled) else {
         return;
     };
+    if matches!(cmd, tray::TrayCommand::Settings) {
+        open_settings();
+        return;
+    }
     STATE.with(|s| {
         let mut b = s.borrow_mut();
         let Some(st) = b.as_mut() else { return };
@@ -748,12 +767,161 @@ fn show_status_menu(hwnd: HWND) {
                 let target = !st.enabled;
                 st.set_enabled(target);
             }
+            tray::TrayCommand::Settings => {}
             tray::TrayCommand::Quit => unsafe {
                 PostQuitMessage(0);
             },
         }
         st.sync_tray();
     });
+}
+
+/// 打开设置窗口：先结束当前输入会话并隐藏候选窗。
+fn open_settings() {
+    let cfg = STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else {
+            return None;
+        };
+        st.learn.abort();
+        st.clear();
+        st.dirty = true;
+        CandView::hide();
+        Some(st.cfg.clone())
+    });
+    if let Some(cfg) = cfg {
+        settings::show(&cfg);
+    }
+}
+
+/// 应用设置面板提交的修改：校验词典、写回 Yzime.ini 并热重载各组件。
+pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else {
+            return Ok(());
+        };
+        let old = st.cfg.clone();
+        let mut new_cfg = old.clone();
+        match form.scheme_idx {
+            1 => {
+                new_cfg.scheme = Scheme::Xiaohe;
+                new_cfg.dict_file = "pinyin.yzd".to_string();
+            }
+            2 => {
+                new_cfg.scheme = Scheme::Wubi;
+                new_cfg.dict_file = "wubi98.yzd".to_string();
+            }
+            3 => {
+                new_cfg.scheme = Scheme::Wubi;
+                new_cfg.dict_file = "wubi86.yzd".to_string();
+            }
+            _ => {
+                new_cfg.scheme = Scheme::Pinyin;
+                new_cfg.dict_file = "pinyin.yzd".to_string();
+            }
+        }
+        new_cfg.font_name = form.font_name;
+        new_cfg.font_size = form.font_size.clamp(10, 48);
+        new_cfg.page_size = form.page_size.clamp(1, 9);
+        new_cfg.traditional = form.traditional;
+        new_cfg.fuzhuma = form.fuzhuma;
+        new_cfg.fuzzy = if form.fuzzy {
+            Fuzzy::common()
+        } else {
+            Fuzzy::none()
+        };
+        new_cfg.learning = form.learning;
+        new_cfg.wordfrequency = form.wordfrequency;
+        new_cfg.decfre = form.decfre;
+        new_cfg.fixedword = form.fixedword;
+        new_cfg.tofirst = form.tofirst;
+        new_cfg.show_float = form.show_float;
+        new_cfg.show_tray = form.show_tray;
+
+        // 方案/词典变化：先尝试加载新词典；失败则不保存、不改动当前状态
+        let scheme_changed = new_cfg.scheme != old.scheme || new_cfg.dict_file != old.dict_file;
+        let new_dict = if scheme_changed {
+            let path = st.data_dir.join(&new_cfg.dict_file);
+            match Dict::open(&path) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    return Err(format!(
+                        "加载词典 {} 失败：{e}\n请先构建该词典或选择其它方案。",
+                        new_cfg.dict_file
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(e) = new_cfg.save_to(&st.data_dir.join("Yzime.ini")) {
+            return Err(format!("保存配置失败：{e}"));
+        }
+
+        // 结束当前输入会话并隐藏候选窗
+        st.learn.abort();
+        st.clear();
+        st.dirty = true;
+        CandView::hide();
+
+        // 热重载引擎
+        if let Some(d) = new_dict {
+            st.engine.replace_dict(d, new_cfg.scheme, new_cfg.fuzzy);
+        } else if new_cfg.fuzzy != old.fuzzy {
+            st.engine.set_fuzzy(new_cfg.fuzzy);
+        }
+        if new_cfg.fuzhuma != old.fuzhuma {
+            let fzm = if new_cfg.fuzhuma {
+                Fzm::load(&st.data_dir.join("@fzm.txt"))
+            } else {
+                Fzm::default()
+            };
+            st.engine.set_fzm(fzm);
+        }
+        if new_cfg.traditional != old.traditional {
+            st.s2t = if new_cfg.traditional {
+                S2t::load(&st.data_dir.join("@s2t.txt"))
+            } else {
+                S2t::default()
+            };
+        }
+        // 候选窗外观变化：重建窗口与字体/画刷
+        let view_changed = new_cfg.font_name != old.font_name
+            || new_cfg.font_size != old.font_size
+            || new_cfg.bg != old.bg
+            || new_cfg.text != old.text
+            || new_cfg.focus_bg != old.focus_bg
+            || new_cfg.focus_text != old.focus_text
+            || new_cfg.code_color != old.code_color
+            || new_cfg.border != old.border;
+        if view_changed {
+            CandView::recreate(&new_cfg);
+        }
+        // 状态图标显隐
+        if new_cfg.show_tray != old.show_tray {
+            if new_cfg.show_tray {
+                tray::add(st.host, st.chinese, st.enabled);
+                st.tray_added = true;
+            } else {
+                tray::remove(st.host);
+                st.tray_added = false;
+            }
+        }
+        if new_cfg.show_float != old.show_float {
+            if new_cfg.show_float {
+                st.float_added = float::create(st.host, st.chinese, st.enabled);
+            } else {
+                float::destroy();
+                st.float_added = false;
+            }
+        }
+        st.cfg = new_cfg;
+        st.tray_dirty = true;
+        st.sync_tray();
+        Ok(())
+    })
 }
 
 /// 把用户层最新快照交给后台线程原子落盘（无变化时跳过）。
@@ -1030,6 +1198,7 @@ fn main() {
         h
     };
 
+    let (show_tray, show_float) = (cfg.show_tray, cfg.show_float);
     STATE.with(|s| {
         *s.borrow_mut() = Some(AppState {
             engine,
@@ -1052,13 +1221,31 @@ fn main() {
             saver: AsyncSaver::start(),
             user_dirty: false,
             tray_dirty: false,
+            data_dir: data_dir.clone(),
+            tray_added: false,
+            float_added: false,
         });
     });
     unsafe {
         SetTimer(host, TIMER_SAVE, 1000, None);
     }
-    tray::add(host, true, true);
-    float::create(host, true, true);
+    let tray_added = if show_tray {
+        tray::add(host, true, true);
+        true
+    } else {
+        false
+    };
+    let float_added = if show_float {
+        float::create(host, true, true)
+    } else {
+        false
+    };
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.tray_added = tray_added;
+            st.float_added = float_added;
+        }
+    });
 
     let hook = unsafe {
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0)

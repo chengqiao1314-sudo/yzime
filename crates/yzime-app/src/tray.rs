@@ -14,13 +14,15 @@ const TRAY_ID: u32 = 1;
 const CMD_ZH: usize = 1;
 const CMD_EN: usize = 2;
 const CMD_TOGGLE_ENABLE: usize = 3;
-const CMD_QUIT: usize = 4;
+const CMD_SETTINGS: usize = 4;
+const CMD_QUIT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     Chinese,
     English,
     ToggleEnabled,
+    Settings,
     Quit,
 }
 
@@ -202,6 +204,9 @@ pub fn show_menu(hwnd: HWND, chinese: bool, enabled: bool) -> Option<TrayCommand
         let toggle_text = wide(if enabled { "停用输入法" } else { "启用输入法" });
         AppendMenuW(menu, MF_STRING, CMD_TOGGLE_ENABLE, toggle_text.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let settings = wide("设置…");
+        AppendMenuW(menu, MF_STRING, CMD_SETTINGS, settings.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let quit = wide("退出");
         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
 
@@ -223,6 +228,7 @@ pub fn show_menu(hwnd: HWND, chinese: bool, enabled: bool) -> Option<TrayCommand
             CMD_ZH => Some(TrayCommand::Chinese),
             CMD_EN => Some(TrayCommand::English),
             CMD_TOGGLE_ENABLE => Some(TrayCommand::ToggleEnabled),
+            CMD_SETTINGS => Some(TrayCommand::Settings),
             CMD_QUIT => Some(TrayCommand::Quit),
             _ => None,
         }

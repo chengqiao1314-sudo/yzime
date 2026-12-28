@@ -140,6 +140,18 @@ impl Engine {
         self.fuzzy = fuzzy;
     }
 
+    /// 热切换词典与方案（保留内存中的用户层）。
+    pub fn replace_dict(&mut self, dict: Dict, scheme: Scheme, fuzzy: Fuzzy) {
+        self.dict = dict;
+        self.scheme = scheme;
+        self.fuzzy = fuzzy;
+    }
+
+    /// 热重载辅助码表。
+    pub fn set_fzm(&mut self, fzm: Fzm) {
+        self.fzm = fzm;
+    }
+
     pub fn query(&self, input: &str, limit: usize) -> QueryResult {
         let limit = limit.min(self.max_candidates).max(1);
         let raw = input.trim();
