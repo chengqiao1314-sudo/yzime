@@ -200,10 +200,11 @@ impl Engine {
                 if v.is_empty() || !seen.insert((k.clone(), v.clone())) {
                     continue;
                 }
-                let w = self.user.get(&k, &v).unwrap_or(dict.entry_weight(i));
-                if w == 0 {
+                let user_w = self.user.get(&k, &v);
+                if user_w == Some(0) {
                     continue;
                 }
+                let w = user_w.unwrap_or(dict.entry_weight(i));
                 items.push((k, v, w));
             }
         };
@@ -495,19 +496,9 @@ impl Engine {
                         }
                     }
                 }
-                // 3. 更长词（编码前缀）
-                self.add_prefix_merged(
-                    &mut out,
-                    &mut seen,
-                    &key,
-                    limit * 2,
-                    false,
-                    true,
-                    None,
-                    full_key,
-                    letters,
-                );
-                // 4. 模糊音变体
+                // 3. 精确输入只保留同编码词条（与影子 Get_jianpin 精确分支一致），
+                //    不再追加更长前缀词，避免「de」出现「的的镜盟钗誓」这类长词干扰常用词排序
+                // 4. 模糊音变体（同样只取精确编码）
                 if self.fuzzy.any() {
                     for alt in expand_fuzzy_keys(&p.segments, &self.fuzzy, 32) {
                         if alt == key {
@@ -517,17 +508,6 @@ impl Engine {
                             let rest = rest_letters_for(full_key, letters, &e.key);
                             self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, rest);
                         }
-                        self.add_prefix_merged(
-                            &mut out,
-                            &mut seen,
-                            &alt,
-                            limit,
-                            false,
-                            true,
-                            None,
-                            full_key,
-                            letters,
-                        );
                     }
                 }
             } else {
@@ -580,8 +560,9 @@ impl Engine {
                 }
             }
 
-            // 单字回退
-            if out.len() < limit {
+            // 首音节回退：仅当完整输入没有任何精确候选时（如长词未收录），
+            // 用首音节前缀给出候选，避免在已有精确词条后再混入大量长词
+            if out.is_empty() && p.segments.len() > 1 {
                 let first = &p.segments[0];
                 self.add_prefix_merged(
                     &mut out,
@@ -650,14 +631,12 @@ impl Engine {
             if value.is_empty() || !seen.insert(value.to_string()) {
                 continue;
             }
-            let weight = self
-                .user
-                .get(key, value)
-                .unwrap_or(self.dict.entry_weight(i));
-            // 用户层权重 0 表示隐藏/删除该候选
-            if weight == 0 {
+            // 用户层权重 0 表示隐藏/删除该候选；基础词典权重 0 是正常的低频词，保留在末尾
+            let user_w = self.user.get(key, value);
+            if user_w == Some(0) {
                 continue;
             }
+            let weight = user_w.unwrap_or(self.dict.entry_weight(i));
             items.push((
                 ExactEntry {
                     value: value.to_string(),
@@ -713,13 +692,11 @@ impl Engine {
             if value.is_empty() || !seen.insert((key.to_string(), value.to_string())) {
                 continue;
             }
-            let weight = self
-                .user
-                .get(key, value)
-                .unwrap_or(self.dict.entry_weight(i));
-            if weight == 0 {
+            let user_w = self.user.get(key, value);
+            if user_w == Some(0) {
                 continue;
             }
+            let weight = user_w.unwrap_or(self.dict.entry_weight(i));
             let group = match prefer_syllables {
                 Some(p) if syllable_count(key) != p => 1,
                 _ => 0,
@@ -783,13 +760,11 @@ impl Engine {
             if value.is_empty() || !seen.insert((key.to_string(), value.to_string())) {
                 continue;
             }
-            let weight = self
-                .user
-                .get(key, value)
-                .unwrap_or(self.dict.entry_weight(i));
-            if weight == 0 {
+            let user_w = self.user.get(key, value);
+            if user_w == Some(0) {
                 continue;
             }
+            let weight = user_w.unwrap_or(self.dict.entry_weight(i));
             items.push((
                 ExactEntry {
                     value: value.to_string(),
@@ -1232,6 +1207,23 @@ mod tests {
         let res = engine.query("rushi", 10);
         assert!(res.candidates.iter().any(|c| c.value == "如实"));
         assert!(!res.candidates.iter().any(|c| c.source == CandidateSource::Raw));
+    }
+
+    #[test]
+    fn single_syllable_exact_order_and_zero_weight() {
+        let data = "de\t的\t100\nde\t地\t50\nde\t嘚\t0\nde'di'que'que\t的的的确确\t200\n";
+        let engine = test_engine(data, UserDb::new());
+        let res = engine.query("de", 20);
+        let vals: Vec<&str> = res.candidates.iter().map(|c| c.value.as_str()).collect();
+        // 精确按权重降序；基础词典权重 0 的词保留在末尾；单音节不混入更长前缀词
+        assert_eq!(vals, vec!["的", "地", "嘚"]);
+        // 用户层权重 0 屏蔽基础词条
+        let mut user = UserDb::new();
+        user.set("de", "地", 0);
+        let engine = test_engine(data, user);
+        let res = engine.query("de", 20);
+        let vals: Vec<&str> = res.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(vals, vec!["的", "嘚"]);
     }
 
     #[test]

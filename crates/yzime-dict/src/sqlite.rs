@@ -420,8 +420,18 @@ fn value_to_string(v: &SqlValue) -> Option<String> {
 fn value_to_u32(v: &SqlValue) -> Option<u32> {
     match v {
         SqlValue::Integer(i) => Some((*i).clamp(0, u32::MAX as i64) as u32),
-        SqlValue::Real(f) => Some((*f as i64).clamp(0, u32::MAX as i64) as u32),
-        SqlValue::Text(s) => s.trim().parse::<i64>().ok().map(|i| i.clamp(0, u32::MAX as i64) as u32),
+        SqlValue::Real(f) => Some((*f).round().clamp(0.0, u32::MAX as f64) as u32),
+        SqlValue::Text(s) => {
+            let t = s.trim();
+            t.parse::<i64>()
+                .ok()
+                .map(|i| i.clamp(0, u32::MAX as i64) as u32)
+                .or_else(|| {
+                    t.parse::<f64>()
+                        .ok()
+                        .map(|f| f.round().clamp(0.0, u32::MAX as f64) as u32)
+                })
+        }
         _ => None,
     }
 }

@@ -100,9 +100,15 @@ pub fn build_from_tsv<R: BufRead>(reader: R, out_path: &Path) -> io::Result<Buil
         if !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'') {
             continue;
         }
+        // 影子 ciku.db 的部分词频为小数（如 的=365292.835），按四舍五入取整，避免解析失败变成 0
         let weight = parts
             .get(2)
-            .and_then(|w| w.trim().parse::<i64>().ok())
+            .and_then(|w| {
+                let t = w.trim();
+                t.parse::<i64>()
+                    .ok()
+                    .or_else(|| t.parse::<f64>().ok().map(|f| f.round() as i64))
+            })
             .unwrap_or(0)
             .clamp(0, u32::MAX as i64) as u32;
         stats.raw_lines += 1;

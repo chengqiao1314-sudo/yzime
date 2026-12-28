@@ -40,10 +40,17 @@ def export_table(db_path, table, out_path, columns):
         cur.execute(f"SELECT {cols} FROM '{table}'")
         n = 0
         with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+            is_weight = columns == ("key", "value", "weight")
             for row in cur:
                 parts = ["" if v is None else str(v) for v in row]
                 if not parts[0] or not parts[1]:
                     continue
+                if is_weight and len(parts) >= 3:
+                    # 影子部分词频为小数（如 365292.835），统一四舍五入为整数
+                    try:
+                        parts[2] = str(max(0, int(round(float(parts[2])))))
+                    except ValueError:
+                        parts[2] = "0"
                 f.write("\t".join(parts) + "\n")
                 n += 1
         print(f"导出 {table}: {n} 行 -> {out_path}")
@@ -71,7 +78,7 @@ def export_english(db_path, out_path):
                 word = "" if key is None else str(key).strip().lower()
                 if not word or not word.isascii() or not word.isalpha():
                     continue
-                f.write(f"{word}\t{word}\t{int(weight or 0)}\n")
+                f.write(f"{word}\t{word}\t{max(0, int(round(float(weight or 0))))}\n")
                 n += 1
         print(f"导出 English: {n} 行 -> {out_path}")
         return n
