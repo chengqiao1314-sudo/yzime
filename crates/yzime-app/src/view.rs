@@ -42,10 +42,20 @@ pub struct CandView {
     sel_text_color: u32,
     code_color: u32,
     dpi: u32,
-    pad: i32,
+    /// 窗口左右外边距
+    pad_x: i32,
+    /// 窗口上下外边距
+    pad_y: i32,
+    /// 候选之间的间距
     gap: i32,
+    /// 选中高亮块相对文字的左右内边距
+    item_pad_x: i32,
+    /// 编码行与候选行之间的间距
+    row_gap: i32,
     /// 字体实际行高（含内部行距），避免按字符高度裁剪文字
     line_h: i32,
+    /// 每行绘制高度（行高 + 上下内边距，让文字与高亮块留白）
+    row_h: i32,
     preedit: String,
     items: Vec<CandItem>,
     selected: usize,
@@ -160,8 +170,12 @@ impl CandView {
             let bg = CreateSolidBrush(cfg.bg);
             let sel_bg = CreateSolidBrush(cfg.focus_bg);
             let border = CreateSolidBrush(cfg.border);
-            let pad = mul_div(10, dpi as i32, 96);
-            let gap = mul_div(16, dpi as i32, 96);
+            let pad_x = mul_div(18, dpi as i32, 96);
+            let pad_y = mul_div(14, dpi as i32, 96);
+            let gap = mul_div(18, dpi as i32, 96);
+            let item_pad_x = mul_div(5, dpi as i32, 96);
+            let row_gap = mul_div(8, dpi as i32, 96);
+            let row_h = line_h + mul_div(8, dpi as i32, 96);
             let view = CandView {
                 hwnd,
                 font,
@@ -172,9 +186,13 @@ impl CandView {
                 sel_text_color: cfg.focus_text,
                 code_color: cfg.code_color,
                 dpi,
-                pad,
+                pad_x,
+                pad_y,
                 gap,
+                item_pad_x,
+                row_gap,
                 line_h,
+                row_h,
                 preedit: String::new(),
                 items: Vec::new(),
                 selected: 0,
@@ -221,10 +239,12 @@ impl CandView {
                 return;
             }
             let old = SelectObject(hdc, self.font as HGDIOBJ);
-            let mut x = self.pad;
+            let text_left = self.pad_x + self.item_pad_x;
+            let mut x = text_left;
             let mut layout = Vec::with_capacity(items.len());
             for t in items {
-                let tw = measure_text(hdc, t).max(self.line_h / 2);
+                // 右侧多留 2px，避免 ClearType 字形右缘略微超出测量宽度
+                let tw = measure_text(hdc, t).max(self.line_h / 2) + 2;
                 layout.push(CandItem {
                     text: t.clone(),
                     x0: x,
@@ -236,13 +256,17 @@ impl CandView {
             SelectObject(hdc, old);
             ReleaseDC(self.hwnd, hdc);
 
-            let items_w = if layout.is_empty() { 0 } else { x - self.gap + self.pad };
-            let width = items_w.max(pre_w + self.pad * 2).max(self.pad * 2 + self.line_h);
-            let row_gap = self.pad / 2;
+            let last_x1 = layout
+                .last()
+                .map(|it| it.x1)
+                .unwrap_or(text_left);
+            let width = (last_x1 + self.item_pad_x + self.pad_x)
+                .max(pre_w + text_left * 2)
+                .max(text_left * 2 + self.line_h);
             let height = if layout.is_empty() {
-                self.pad * 2 + self.line_h
+                self.pad_y * 2 + self.row_h
             } else {
-                self.pad * 2 + self.line_h * 2 + row_gap
+                self.pad_y * 2 + self.row_h * 2 + self.row_gap
             };
 
             self.preedit = preedit.to_string();
@@ -301,11 +325,12 @@ impl CandView {
         // 编码行
         SetTextColor(mem, self.code_color);
         let pre = wide(&self.preedit);
+        let text_left = self.pad_x + self.item_pad_x;
         let mut r = RECT {
-            left: self.pad,
-            top: self.pad,
-            right: w - self.pad,
-            bottom: self.pad + self.line_h,
+            left: text_left,
+            top: self.pad_y,
+            right: w - text_left,
+            bottom: self.pad_y + self.row_h,
         };
         DrawTextW(
             mem,
@@ -316,16 +341,23 @@ impl CandView {
         );
 
         // 候选行
-        let row_top = self.pad + self.line_h + self.pad / 2;
+        let row_top = self.pad_y + self.row_h + self.row_gap;
         for (i, item) in self.items.iter().enumerate() {
             let mut r = RECT {
                 left: item.x0,
                 top: row_top,
                 right: item.x1,
-                bottom: row_top + self.line_h,
+                bottom: row_top + self.row_h,
             };
             if i == self.selected {
-                FillRect(mem, &r, self.sel_bg);
+                // 高亮块比文字左右各宽出 item_pad_x，上下由 row_h 留白
+                let hl = RECT {
+                    left: item.x0 - self.item_pad_x,
+                    top: row_top,
+                    right: item.x1 + self.item_pad_x,
+                    bottom: row_top + self.row_h,
+                };
+                FillRect(mem, &hl, self.sel_bg);
                 SetTextColor(mem, self.sel_text_color);
             } else {
                 SetTextColor(mem, self.text_color);
