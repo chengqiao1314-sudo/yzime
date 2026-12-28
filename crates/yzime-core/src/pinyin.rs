@@ -37,8 +37,72 @@ pub enum Scheme {
     Pinyin,
     /// 小鹤双拼
     Xiaohe,
-    /// 形码（五笔等）：按原始编码直接查词，不做拼音解析
+    /// 自然码双拼
+    Ziranma,
+    /// 微软双拼
+    Microsoft,
+    /// 搜狗双拼
+    Sogou,
+    /// 加加双拼
+    Jiajia,
+    /// 智能 ABC 双拼
+    Abc,
+    /// 小月双拼
+    Xiaoyue,
+    /// 大牛双拼
+    Daniu,
+    /// 形码（五笔/郑码/仓颉等）：按原始编码直接查词，不做拼音解析
     Wubi,
+}
+
+/// 命令行/配置字符串转方案（无法识别时回退全拼）。
+pub fn scheme_from_arg(s: &str) -> Scheme {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "xhsp" | "xiaohe" => Scheme::Xiaohe,
+        "ziranma" => Scheme::Ziranma,
+        "microsoft" => Scheme::Microsoft,
+        "sogou" => Scheme::Sogou,
+        "jiajia" => Scheme::Jiajia,
+        "abc" => Scheme::Abc,
+        "xiaoyue" => Scheme::Xiaoyue,
+        "daniu" => Scheme::Daniu,
+        "wubi" | "wubi98" | "wubi86" | "xiaohejm" | "zhengma" | "cangjie" | "xinshiji"
+        | "xingyi" | "xiandaiwubi" | "wubihua" => Scheme::Wubi,
+        _ => Scheme::Pinyin,
+    }
+}
+
+/// 双拼键盘布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShuangpinLayout {
+    Xiaohe,
+    Ziranma,
+    Microsoft,
+    Sogou,
+    Jiajia,
+    Abc,
+    Xiaoyue,
+    Daniu,
+}
+
+impl Scheme {
+    pub fn is_wubi(self) -> bool {
+        matches!(self, Scheme::Wubi)
+    }
+
+    pub fn shuangpin_layout(self) -> Option<ShuangpinLayout> {
+        Some(match self {
+            Scheme::Xiaohe => ShuangpinLayout::Xiaohe,
+            Scheme::Ziranma => ShuangpinLayout::Ziranma,
+            Scheme::Microsoft => ShuangpinLayout::Microsoft,
+            Scheme::Sogou => ShuangpinLayout::Sogou,
+            Scheme::Jiajia => ShuangpinLayout::Jiajia,
+            Scheme::Abc => ShuangpinLayout::Abc,
+            Scheme::Xiaoyue => ShuangpinLayout::Xiaoyue,
+            Scheme::Daniu => ShuangpinLayout::Daniu,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,141 +250,271 @@ pub fn parse_full(input: &str) -> Option<Parsed> {
     Some(Parsed { segments, complete })
 }
 
-// ------------------------- 小鹤双拼 -------------------------
+// ------------------------- 双拼（多方案） -------------------------
 
 struct ShuangpinTables {
     pair: HashMap<String, String>,
     single: HashMap<char, String>,
 }
 
-fn xh_final_code(final_: &str) -> Option<&'static str> {
-    Some(match final_ {
-        "a" => "a",
-        "o" => "o",
-        "e" => "e",
-        "i" => "i",
-        "u" => "u",
-        "v" => "v",
-        "ai" => "d",
-        "an" => "j",
-        "ang" => "h",
-        "ao" => "c",
-        "ei" => "w",
-        "en" => "f",
-        "eng" => "g",
-        "er" => "e",
-        "ia" => "x",
-        "ian" => "m",
-        "iang" => "l",
-        "iao" => "n",
-        "ie" => "p",
-        "in" => "b",
-        "ing" => "k",
-        "iong" => "s",
-        "iu" => "q",
-        "ong" => "s",
-        "ou" => "z",
-        "ua" => "x",
-        "uai" => "k",
-        "uan" => "r",
-        "uang" => "l",
-        "ue" => "t",
-        "ui" => "v",
-        "un" => "y",
-        "uo" => "o",
-        "ve" => "t",
-        _ => return None,
-    })
+/// 各双拼方案韵母编码（值可能含逗号表示多个可选键，如大牛）。
+fn final_mapping(layout: ShuangpinLayout) -> &'static [(&'static str, &'static str)] {
+    match layout {
+        ShuangpinLayout::Xiaohe => &[
+            ("ai", "d"), ("an", "j"), ("ang", "h"), ("ao", "c"), ("ch", "i"),
+            ("ei", "w"), ("en", "f"), ("eng", "g"), ("er", "e"), ("ia", "x"),
+            ("ian", "m"), ("iang", "l"), ("iao", "n"), ("ie", "p"), ("in", "b"),
+            ("ing", "k"), ("iong", "s"), ("iu", "q"), ("ong", "s"), ("ou", "z"),
+            ("sh", "u"), ("ua", "x"), ("uai", "k"), ("uan", "r"), ("uang", "l"),
+            ("ue", "t"), ("ui", "v"), ("un", "y"), ("uo", "o"), ("v", "v"),
+            ("ve", "t"), ("zh", "v"),
+        ],
+        ShuangpinLayout::Ziranma => &[
+            ("ai", "l"), ("an", "j"), ("ang", "h"), ("ao", "k"), ("ch", "i"),
+            ("ei", "z"), ("en", "f"), ("eng", "g"), ("er", "e"), ("ia", "w"),
+            ("ian", "m"), ("iang", "d"), ("iao", "c"), ("ie", "x"), ("in", "n"),
+            ("ing", "y"), ("iong", "s"), ("iu", "q"), ("ong", "s"), ("ou", "b"),
+            ("sh", "u"), ("ua", "w"), ("uai", "y"), ("uan", "r"), ("uang", "d"),
+            ("ue", "t"), ("ui", "v"), ("un", "p"), ("uo", "o"), ("v", "v"),
+            ("ve", "t"), ("zh", "v"),
+        ],
+        ShuangpinLayout::Microsoft => &[
+            ("ai", "l"), ("an", "j"), ("ang", "h"), ("ao", "k"), ("ch", "i"),
+            ("ei", "z"), ("en", "f"), ("eng", "g"), ("er", "r"), ("ia", "w"),
+            ("ian", "m"), ("iang", "d"), ("iao", "c"), ("ie", "x"), ("in", "n"),
+            ("ing", ";"), ("iong", "s"), ("iu", "q"), ("ong", "s"), ("ou", "b"),
+            ("sh", "u"), ("ua", "w"), ("uai", "y"), ("uan", "r"), ("uang", "d"),
+            ("ue", "t"), ("ui", "v"), ("un", "p"), ("uo", "o"), ("v", "y"),
+            ("ve", "v"), ("zh", "v"),
+        ],
+        ShuangpinLayout::Sogou => &[
+            ("ai", "l"), ("an", "j"), ("ang", "h"), ("ao", "k"), ("ch", "i"),
+            ("ei", "z"), ("en", "f"), ("eng", "g"), ("er", "r"), ("ia", "w"),
+            ("ian", "m"), ("iang", "d"), ("iao", "c"), ("ie", "x"), ("in", "n"),
+            ("ing", ";"), ("iong", "s"), ("iu", "q"), ("ong", "s"), ("ou", "b"),
+            ("sh", "u"), ("ua", "w"), ("uai", "y"), ("uan", "r"), ("uang", "d"),
+            ("ue", "t"), ("ui", "v"), ("un", "p"), ("uo", "o"), ("v", "y"),
+            ("ve", "t"), ("zh", "v"),
+        ],
+        ShuangpinLayout::Jiajia => &[
+            ("ai", "s"), ("an", "f"), ("ang", "g"), ("ao", "d"), ("ch", "u"),
+            ("ei", "w"), ("en", "r"), ("eng", "t"), ("er", "q"), ("ia", "b"),
+            ("ian", "j"), ("iang", "h"), ("iao", "k"), ("ie", "m"), ("in", "l"),
+            ("ing", "q"), ("iong", "y"), ("iu", "n"), ("ong", "y"), ("ou", "p"),
+            ("sh", "i"), ("ua", "b"), ("uai", "x"), ("uan", "c"), ("uang", "h"),
+            ("ue", "x"), ("ui", "v"), ("un", "z"), ("uo", "o"), ("v", "v"),
+            ("ve", "x"), ("zh", "v"),
+        ],
+        ShuangpinLayout::Abc => &[
+            ("ai", "l"), ("an", "j"), ("ang", "h"), ("ao", "k"), ("ch", "e"),
+            ("ei", "q"), ("en", "f"), ("eng", "g"), ("er", "r"), ("ia", "d"),
+            ("ian", "w"), ("iang", "t"), ("iao", "z"), ("ie", "x"), ("in", "c"),
+            ("ing", "y"), ("iong", "s"), ("iu", "r"), ("ong", "s"), ("ou", "b"),
+            ("sh", "v"), ("ua", "d"), ("uai", "c"), ("uan", "p"), ("uang", "t"),
+            ("ue", "m"), ("ui", "m"), ("un", "n"), ("uo", "o"), ("v", "v"),
+            ("ve", "m"), ("zh", "a"),
+        ],
+        ShuangpinLayout::Xiaoyue => &[
+            ("ai", "k"), ("an", "j"), ("ang", "h"), ("ao", "s"), ("ch", "i"),
+            ("ei", "w"), ("en", "m"), ("eng", "z"), ("ia", "x"), ("ian", "c"),
+            ("iang", "v"), ("iao", "n"), ("ie", "p"), ("in", "d"), ("ing", "f"),
+            ("iong", "j"), ("iu", "t"), ("ong", "l"), ("ou", "r"), ("sh", "u"),
+            ("ua", "f"), ("uai", "c"), ("uan", "g"), ("uang", "v"), ("ue", "b"),
+            ("ui", "d"), ("un", "y"), ("uo", "o"), ("v", "q"), ("ve", "b"),
+            ("zh", "v"),
+        ],
+        ShuangpinLayout::Daniu => &[
+            ("ai", "h"), ("an", "d"), ("ang", "f"), ("ao", "s"), ("ch", "i"),
+            ("ei", "w"), ("en", "k"), ("eng", "j"), ("er", "u"), ("ia", "k"),
+            ("ian", "c"), ("iang", "n"), ("iao", "m"), ("ie", "p"), ("in", "b"),
+            ("ing", "g"), ("iong", "l"), ("iu", "t"), ("ong", "l"), ("ou", "r"),
+            ("sh", "u,v"), ("ua", "q"), ("uai", "g"), ("uan", "z"), ("uang", "x"),
+            ("ue", "h"), ("ui", "n,v"), ("un", "y"), ("uo", "o"), ("van", "j"),
+            ("ve", "x"), ("vn", "w"), ("zh", "a,o"),
+        ],
+    }
 }
 
-fn xh_init_code(initial: &str) -> Option<&'static str> {
-    Some(match initial {
-        "zh" => "v",
-        "ch" => "i",
-        "sh" => "u",
-        "b" => "b",
-        "p" => "p",
-        "m" => "m",
-        "f" => "f",
-        "d" => "d",
-        "t" => "t",
-        "n" => "n",
-        "l" => "l",
-        "g" => "g",
-        "k" => "k",
-        "h" => "h",
-        "j" => "j",
-        "q" => "q",
-        "x" => "x",
-        "r" => "r",
-        "z" => "z",
-        "c" => "c",
-        "s" => "s",
-        "y" => "y",
-        "w" => "w",
-        _ => return None,
-    })
+/// 零声母编码模式：1=首字母+末字母/韵母码，2=首字母+韵母码，b'o'/b'e'=固定引导键+韵母码。
+fn zero_initial_mode(layout: ShuangpinLayout) -> u8 {
+    match layout {
+        ShuangpinLayout::Xiaohe | ShuangpinLayout::Ziranma | ShuangpinLayout::Xiaoyue => b'1',
+        ShuangpinLayout::Jiajia => b'2',
+        ShuangpinLayout::Microsoft | ShuangpinLayout::Sogou | ShuangpinLayout::Abc => b'o',
+        ShuangpinLayout::Daniu => b'e',
+    }
 }
 
-fn shuangpin_tables() -> &'static ShuangpinTables {
-    static TABLES: OnceLock<ShuangpinTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut pair = HashMap::new();
-        let mut single = HashMap::new();
-        for s in SYLLABLES.split_whitespace() {
-            // 拆声母（最长优先）
-            let initial = if s.starts_with("zh") || s.starts_with("ch") || s.starts_with("sh") {
-                &s[..2]
-            } else if s.as_bytes()[0].is_ascii_alphabetic()
-                && !matches!(s.as_bytes()[0], b'a' | b'e' | b'o')
-            {
-                &s[..1]
-            } else {
-                ""
-            };
-            let final_ = &s[initial.len()..];
-            if initial.is_empty() {
-                // 零声母
-                match s {
-                    "a" | "e" | "o" => {
-                        single.insert(s.as_bytes()[0] as char, s.to_string());
-                    }
-                    "ang" => {
-                        pair.insert("ah".to_string(), "ang".to_string());
-                    }
-                    "eng" => {
-                        pair.insert("eg".to_string(), "eng".to_string());
-                    }
-                    _ => {
-                        // ai an ao ei en er ou：编码与全拼一致
-                        if s.len() == 2 {
+fn split_codes(spec: &str) -> Vec<&str> {
+    spec.split(',').filter(|s| !s.is_empty()).collect()
+}
+
+/// 韵母/零声母的候选编码列表（未收录返回 None）。
+fn final_code_list(layout: ShuangpinLayout, key: &str) -> Option<Vec<&'static str>> {
+    let table = final_mapping(layout);
+    if let Some((_, spec)) = table.iter().find(|(k, _)| *k == key) {
+        return Some(split_codes(spec));
+    }
+    // 缺省：a/o/e/i/u/v 保持自身；ve/van/vn 回退到 ue/uan/un
+    match key {
+        "a" | "o" | "e" | "i" | "u" | "v" => {
+            // 返回静态字符串需来自表，这里直接在表中未命中时用固定字面量
+            Some(vec![match key {
+                "a" => "a",
+                "o" => "o",
+                "e" => "e",
+                "i" => "i",
+                "u" => "u",
+                _ => "v",
+            }])
+        }
+        "ve" => final_code_list(layout, "ue"),
+        "van" => final_code_list(layout, "uan"),
+        "vn" => final_code_list(layout, "un"),
+        _ => None,
+    }
+}
+
+fn init_code_list(layout: ShuangpinLayout, initial: &str) -> Option<Vec<&'static str>> {
+    match initial {
+        "zh" | "ch" | "sh" => {
+            let table = final_mapping(layout);
+            table
+                .iter()
+                .find(|(k, _)| *k == initial)
+                .map(|(_, spec)| split_codes(spec))
+        }
+        "b" | "p" | "m" | "f" | "d" | "t" | "n" | "l" | "g" | "k" | "h" | "j" | "q"
+        | "x" | "r" | "z" | "c" | "s" | "y" | "w" => Some(vec![match initial {
+            "b" => "b",
+            "p" => "p",
+            "m" => "m",
+            "f" => "f",
+            "d" => "d",
+            "t" => "t",
+            "n" => "n",
+            "l" => "l",
+            "g" => "g",
+            "k" => "k",
+            "h" => "h",
+            "j" => "j",
+            "q" => "q",
+            "x" => "x",
+            "r" => "r",
+            "z" => "z",
+            "c" => "c",
+            "s" => "s",
+            "y" => "y",
+            _ => "w",
+        }]),
+        _ => None,
+    }
+}
+
+fn build_shuangpin_tables(layout: ShuangpinLayout) -> ShuangpinTables {
+    let mut pair = HashMap::new();
+    let mut single = HashMap::new();
+    let zero_mode = zero_initial_mode(layout);
+    for s in SYLLABLES.split_whitespace() {
+        let initial = if s.starts_with("zh") || s.starts_with("ch") || s.starts_with("sh") {
+            &s[..2]
+        } else if s.as_bytes()[0].is_ascii_alphabetic()
+            && !matches!(s.as_bytes()[0], b'a' | b'e' | b'o')
+        {
+            &s[..1]
+        } else {
+            ""
+        };
+        let final_ = &s[initial.len()..];
+        if initial.is_empty() {
+            // 零声母
+            match zero_mode {
+                b'1' => {
+                    if s.len() == 2 {
+                        if s == "a" || s == "e" || s == "o" {
+                            single.insert(s.as_bytes()[0] as char, s.to_string());
+                        } else {
                             pair.insert(s.to_string(), s.to_string());
+                        }
+                    } else if let Some(codes) = final_code_list(layout, s) {
+                        for fc in codes {
+                            let code = format!("{}{}", &s[..1], fc);
+                            pair.entry(code).or_insert_with(|| s.to_string());
                         }
                     }
                 }
-                continue;
+                b'2' => {
+                    if s == "a" || s == "e" || s == "o" {
+                        single.insert(s.as_bytes()[0] as char, s.to_string());
+                    } else if let Some(codes) = final_code_list(layout, s) {
+                        for fc in codes {
+                            let code = format!("{}{}", &s[..1], fc);
+                            pair.entry(code).or_insert_with(|| s.to_string());
+                        }
+                    }
+                }
+                guide => {
+                    if s.len() == 1 && s.as_bytes()[0] == guide {
+                        single.insert(guide as char, s.to_string());
+                    } else if let Some(codes) = final_code_list(layout, s) {
+                        for fc in codes {
+                            let code = format!("{}{}", guide as char, fc);
+                            pair.entry(code).or_insert_with(|| s.to_string());
+                        }
+                    }
+                }
             }
-            if let (Some(ic), Some(fc)) = (xh_init_code(initial), xh_final_code(final_)) {
+            continue;
+        }
+        let (Some(inits), Some(finals)) = (
+            init_code_list(layout, initial),
+            final_code_list(layout, final_),
+        ) else {
+            continue;
+        };
+        for ic in inits {
+            for fc in &finals {
                 let code = format!("{ic}{fc}");
                 pair.entry(code).or_insert_with(|| s.to_string());
-                // 单声母：只输入声母键时给出该声母（作为不完整音节）
-                single.insert(ic.chars().next().unwrap(), initial.to_string());
+            }
+            if let Some(ch) = ic.chars().next() {
+                single.entry(ch).or_insert_with(|| initial.to_string());
             }
         }
-        ShuangpinTables { pair, single }
-    })
+    }
+    ShuangpinTables { pair, single }
 }
 
-/// 小鹤双拼解析。输入只允许 a-z 与 `'`。
-pub fn parse_shuangpin(input: &str) -> Option<Parsed> {
+fn shuangpin_tables(layout: ShuangpinLayout) -> &'static ShuangpinTables {
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<u8, &'static ShuangpinTables>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = layout as u8;
+    if let Ok(map) = cache.lock() {
+        if let Some(t) = map.get(&key) {
+            return t;
+        }
+    }
+    let t: &'static ShuangpinTables = Box::leak(Box::new(build_shuangpin_tables(layout)));
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, t);
+    }
+    t
+}
+
+/// 双拼解析（按指定布局）。输入允许 a-z、`'`，以及微软/搜狗方案用于 ing 的 `;`。
+pub fn parse_shuangpin_layout(input: &str, layout: ShuangpinLayout) -> Option<Parsed> {
     let s = input.to_ascii_lowercase();
     if s.is_empty() {
         return None;
     }
-    if !s.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'') {
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b';')
+    {
         return None;
     }
-    let tables = shuangpin_tables();
+    let tables = shuangpin_tables(layout);
     let groups: Vec<&str> = s.split('\'').filter(|g| !g.is_empty()).collect();
     if groups.is_empty() {
         return None;
@@ -340,7 +534,6 @@ pub fn parse_shuangpin(input: &str) -> Option<Parsed> {
                         i += 2;
                     }
                     None => {
-                        // 末尾不完整：声母键单独出现
                         if i + 1 == bytes.len() - 1 && gi == last_idx {
                             let ch = bytes[i] as char;
                             if let Some(init) = tables.single.get(&ch) {
@@ -353,7 +546,6 @@ pub fn parse_shuangpin(input: &str) -> Option<Parsed> {
                     }
                 }
             } else {
-                // 单个字符
                 if gi != last_idx {
                     return None;
                 }
@@ -369,6 +561,11 @@ pub fn parse_shuangpin(input: &str) -> Option<Parsed> {
         return None;
     }
     Some(Parsed { segments, complete })
+}
+
+/// 小鹤双拼解析（兼容旧接口）。
+pub fn parse_shuangpin(input: &str) -> Option<Parsed> {
+    parse_shuangpin_layout(input, ShuangpinLayout::Xiaohe)
 }
 
 // ------------------------- 模糊音 -------------------------
@@ -616,6 +813,44 @@ mod tests {
         assert_eq!(p.segments, vec!["ju"]);
         let p = parse_shuangpin("jt").unwrap();
         assert_eq!(p.segments, vec!["jue"]);
+    }
+
+    #[test]
+    fn shuangpin_variants() {
+        let key = |input: &str, layout: ShuangpinLayout| {
+            parse_shuangpin_layout(input, layout).map(|p| p.key_prefix())
+        };
+        // 自然码：zhong=vs，ai=ai（零声母 2 字母保持原样）
+        assert_eq!(key("vs", ShuangpinLayout::Ziranma).as_deref(), Some("zhong"));
+        assert_eq!(key("ai", ShuangpinLayout::Ziranma).as_deref(), Some("ai"));
+        // 微软：ing=;，零声母 o 引导（ai=ol）
+        assert_eq!(key("x;", ShuangpinLayout::Microsoft).as_deref(), Some("xing"));
+        assert_eq!(key("ol", ShuangpinLayout::Microsoft).as_deref(), Some("ai"));
+        assert_eq!(key("vs", ShuangpinLayout::Microsoft).as_deref(), Some("zhong"));
+        // 搜狗：ing=;，ve=t
+        assert_eq!(key("x;", ShuangpinLayout::Sogou).as_deref(), Some("xing"));
+        assert_eq!(key("jt", ShuangpinLayout::Sogou).as_deref(), Some("jue"));
+        // 加加：zhong=vy，ai=as（零声母首字母+韵母码）
+        assert_eq!(key("vy", ShuangpinLayout::Jiajia).as_deref(), Some("zhong"));
+        assert_eq!(key("as", ShuangpinLayout::Jiajia).as_deref(), Some("ai"));
+        // ABC：zhong=as（zh=a, ong=s），ai=ol
+        assert_eq!(key("as", ShuangpinLayout::Abc).as_deref(), Some("zhong"));
+        assert_eq!(key("ol", ShuangpinLayout::Abc).as_deref(), Some("ai"));
+        // 小月：zhong=vl，ang=ah，ai=ai
+        assert_eq!(key("vl", ShuangpinLayout::Xiaoyue).as_deref(), Some("zhong"));
+        assert_eq!(key("ah", ShuangpinLayout::Xiaoyue).as_deref(), Some("ang"));
+        assert_eq!(key("ai", ShuangpinLayout::Xiaoyue).as_deref(), Some("ai"));
+        // 大牛：zh 支持 a/o 两个键（al/ol 都是 zhong），零声母 e 引导（ai=eh）
+        assert_eq!(key("al", ShuangpinLayout::Daniu).as_deref(), Some("zhong"));
+        assert_eq!(key("ol", ShuangpinLayout::Daniu).as_deref(), Some("zhong"));
+        assert_eq!(key("eh", ShuangpinLayout::Daniu).as_deref(), Some("ai"));
+        let p = parse_shuangpin_layout("u", ShuangpinLayout::Daniu).unwrap();
+        assert_eq!(p.segments, vec!["sh"]);
+        assert!(!p.complete);
+        // 单声母不完整
+        let p = parse_shuangpin_layout("v", ShuangpinLayout::Xiaohe).unwrap();
+        assert_eq!(p.segments, vec!["zh"]);
+        assert!(!p.complete);
     }
 
     #[test]

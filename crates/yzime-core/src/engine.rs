@@ -9,9 +9,10 @@ use std::collections::HashSet;
 use yzime_dict::Dict;
 
 use crate::fzm::Fzm;
-use crate::phrase::PhraseTable;
+use crate::phrase::{comment_is_key_sim, comment_position, PhraseTable};
 use crate::pinyin::{
-    expand_fuzzy_keys, jianpin_of_letters, parse_full, parse_shuangpin, Fuzzy, Parsed, Scheme,
+    expand_fuzzy_keys, jianpin_of_letters, parse_full, parse_shuangpin_layout, Fuzzy, Parsed,
+    Scheme,
 };
 use crate::userdb::UserDb;
 
@@ -31,6 +32,14 @@ pub enum CandidateSource {
     Symbol,
     /// 无法解析或无匹配时的原始输入回退（空格/回车原样上屏）
     Raw,
+    /// 英文词库候选（`'` 引导的临时英文模式）
+    English,
+    /// 形码模式下 `z` 引导的临时拼音候选
+    ZPinyin,
+    /// 自定义短语备注为 `000`：精确匹配后自动上屏
+    CustomAuto,
+    /// 自定义短语备注含 `{}`：模拟按键
+    CustomKey,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +93,12 @@ pub struct Engine {
     customs: PhraseTable,
     symbols: PhraseTable,
     fzm: Fzm,
+    /// 英文词库（`Data/English.yzd`，可选）
+    english: Option<Dict>,
+    /// 拼音基础词典（形码方案下用于 `z` 引导拼音，可选）
+    pinyin_dict: Option<Dict>,
+    /// 形码方案是否开启 `z` 引导拼音
+    z_guide: bool,
     max_candidates: usize,
 }
 
@@ -101,8 +116,129 @@ impl Engine {
             customs: PhraseTable::default(),
             symbols: PhraseTable::default(),
             fzm: Fzm::default(),
+            english: None,
+            pinyin_dict: None,
+            z_guide: false,
             max_candidates: 200,
         }
+    }
+
+    /// 挂载英文词库（不存在则保持 None）。
+    pub fn set_english_dict(&mut self, dict: Option<Dict>) {
+        self.english = dict;
+    }
+
+    /// 挂载形码方案下 `z` 引导拼音所用的拼音词典。
+    pub fn set_pinyin_dict(&mut self, dict: Option<Dict>) {
+        self.pinyin_dict = dict;
+    }
+
+    /// 开关形码方案的 `z` 引导拼音。
+    pub fn set_z_guide(&mut self, on: bool) {
+        self.z_guide = on;
+    }
+
+    /// 英文词库前缀查询：按词频降序返回补全候选。
+    pub fn query_english(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        let prefix: String = input
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let limit = limit.max(1).min(self.max_candidates);
+        let Some(dict) = &self.english else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // 精确匹配优先（如 ai -> ai），其余按词频降序补全
+        let mut push = |i: usize, out: &mut Vec<Candidate>, seen: &mut HashSet<String>| -> bool {
+            let word = dict.entry_value(i);
+            if word.is_empty() || !seen.insert(word.to_string()) {
+                return false;
+            }
+            out.push(Candidate {
+                value: word.to_string(),
+                key: dict.entry_key(i).to_string(),
+                weight: dict.entry_weight(i),
+                source: CandidateSource::English,
+                rest_letters: 0,
+            });
+            true
+        };
+        for idx in dict.exact_key(&prefix, limit) {
+            push(idx as usize, &mut out, &mut seen);
+            if out.len() >= limit {
+                return out;
+            }
+        }
+        for idx in dict.prefix_key_ranked(&prefix, limit * 2, false, None) {
+            push(idx as usize, &mut out, &mut seen);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 形码 `z` 引导拼音：用拼音词典（+用户层）查询剩余编码。
+    fn query_aux_pinyin(&self, dict: &Dict, input: &str, limit: usize) -> Vec<Candidate> {
+        let Some(p) = parse_full(input) else {
+            return Vec::new();
+        };
+        let key = p.key_prefix();
+        let mut items: Vec<(String, String, u32)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut collect = |indices: Vec<u32>, items: &mut Vec<(String, String, u32)>, seen: &mut HashSet<(String, String)>| {
+            for idx in indices {
+                let i = idx as usize;
+                let k = dict.entry_key(i).to_string();
+                let v = dict.entry_value(i).to_string();
+                if v.is_empty() || !seen.insert((k.clone(), v.clone())) {
+                    continue;
+                }
+                let w = self.user.get(&k, &v).unwrap_or(dict.entry_weight(i));
+                if w == 0 {
+                    continue;
+                }
+                items.push((k, v, w));
+            }
+        };
+        if p.complete {
+            collect(dict.exact_key(&key, limit * 2), &mut items, &mut seen);
+            for e in self.user.for_key(&key) {
+                if e.weight > 0 && seen.insert((e.key.clone(), e.value.clone())) {
+                    items.push((e.key.clone(), e.value.clone(), e.weight));
+                }
+            }
+        }
+        if items.is_empty() {
+            collect(
+                dict.prefix_key_ranked(&key, limit * 2, false, None),
+                &mut items,
+                &mut seen,
+            );
+            for e in self.user.for_prefix(&key) {
+                if e.weight > 0 && seen.insert((e.key.clone(), e.value.clone())) {
+                    items.push((e.key.clone(), e.value.clone(), e.weight));
+                }
+            }
+        }
+        items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        items
+            .into_iter()
+            .take(limit)
+            .map(|(k, v, w)| Candidate {
+                value: v,
+                key: k,
+                weight: w,
+                source: CandidateSource::ZPinyin,
+                rest_letters: 0,
+            })
+            .collect()
     }
 
     /// 挂载自定义短语、符号表与辅助码表。
@@ -139,6 +275,21 @@ impl Engine {
     /// 整体替换用户层（词库导入/整理后热重载）。
     pub fn replace_user(&mut self, user: UserDb) {
         self.user = user;
+    }
+
+    /// 隐藏/删除某个候选（用户层写入权重 0 作为屏蔽标记）。
+    pub fn hide_entry(&mut self, key: &str, value: &str) -> bool {
+        self.user.set(key, value, 0)
+    }
+
+    /// 把某候选置顶（权重设为同编码最高权重 + 1）。
+    pub fn promote_entry(&mut self, key: &str, value: &str) -> bool {
+        let top = self
+            .exact_entries(key, 8)
+            .first()
+            .map(|e| e.weight)
+            .unwrap_or(0);
+        self.user.set(key, value, top.saturating_add(1))
     }
 
     /// 基础词典中某 `(key, value)` 的权重；不存在返回 `None`。
@@ -216,8 +367,8 @@ impl Engine {
             return result;
         }
 
-        // 辅助码：`拼音\辅助码`（仅拼音方案）
-        let (core_input, fzm_query) = if self.scheme == Scheme::Wubi {
+        // 辅助码：`拼音\辅助码`（仅拼音类方案）
+        let (core_input, fzm_query) = if self.scheme.is_wubi() {
             (raw, None)
         } else {
             split_fzm(raw)
@@ -239,10 +390,12 @@ impl Engine {
             return result;
         }
 
-        let parsed = match self.scheme {
-            Scheme::Pinyin => parse_full(&normalized),
-            Scheme::Xiaohe => parse_shuangpin(&normalized),
-            Scheme::Wubi => None,
+        let parsed = if let Some(layout) = self.scheme.shuangpin_layout() {
+            parse_shuangpin_layout(&normalized, layout)
+        } else if self.scheme == Scheme::Pinyin {
+            parse_full(&normalized)
+        } else {
+            None
         };
         result.parsed = parsed.clone();
 
@@ -253,17 +406,27 @@ impl Engine {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<Candidate> = Vec::new();
 
-        // 自定义短语：精确匹配原始输入，置于候选最前
+        // 自定义短语：精确匹配原始输入，按备注位置编号排序置于候选最前
         let customs_key = raw.to_ascii_lowercase();
-        for e in self.customs.exact(&customs_key) {
+        let mut customs: Vec<_> = self.customs.exact(&customs_key).iter().collect();
+        customs.sort_by_key(|e| comment_position(&e.comment));
+        for e in customs {
             if e.value.is_empty() || !seen.insert(e.value.clone()) {
                 continue;
             }
+            let pos = comment_position(&e.comment);
+            let source = if comment_is_key_sim(&e.comment) {
+                CandidateSource::CustomKey
+            } else if pos == 0 {
+                CandidateSource::CustomAuto
+            } else {
+                CandidateSource::Custom
+            };
             out.push(Candidate {
                 value: e.value.clone(),
                 key: customs_key.clone(),
-                weight: 1_000_000,
-                source: CandidateSource::Custom,
+                weight: 1_000_000u32.saturating_sub(pos.min(999)),
+                source,
                 rest_letters: 0,
             });
             if out.len() >= limit {
@@ -272,7 +435,17 @@ impl Engine {
         }
 
         // 形码方案：精确编码优先，再补编码前缀（更长词）
-        if self.scheme == Scheme::Wubi {
+        if self.scheme.is_wubi() {
+            // z 引导临时拼音
+            if self.z_guide && normalized.starts_with('z') && normalized.len() > 1 {
+                if let Some(pd) = &self.pinyin_dict {
+                    let zcands = self.query_aux_pinyin(pd, &normalized[1..], limit);
+                    if !zcands.is_empty() {
+                        result.candidates = zcands;
+                        return result;
+                    }
+                }
+            }
             let code: String = normalized
                 .chars()
                 .filter(|c| c.is_ascii_alphabetic())
@@ -481,6 +654,10 @@ impl Engine {
                 .user
                 .get(key, value)
                 .unwrap_or(self.dict.entry_weight(i));
+            // 用户层权重 0 表示隐藏/删除该候选
+            if weight == 0 {
+                continue;
+            }
             items.push((
                 ExactEntry {
                     value: value.to_string(),
@@ -492,7 +669,7 @@ impl Engine {
         }
         let base_len = items.len();
         for e in self.user.for_key(key) {
-            if seen.contains(&e.value) {
+            if e.weight == 0 || seen.contains(&e.value) {
                 continue;
             }
             items.push((
@@ -540,6 +717,9 @@ impl Engine {
                 .user
                 .get(key, value)
                 .unwrap_or(self.dict.entry_weight(i));
+            if weight == 0 {
+                continue;
+            }
             let group = match prefer_syllables {
                 Some(p) if syllable_count(key) != p => 1,
                 _ => 0,
@@ -556,6 +736,9 @@ impl Engine {
         }
         let base_len = items.len();
         for e in self.user.for_prefix(prefix) {
+            if e.weight == 0 {
+                continue;
+            }
             if single_char_only && e.value.chars().count() != 1 {
                 continue;
             }
@@ -604,6 +787,9 @@ impl Engine {
                 .user
                 .get(key, value)
                 .unwrap_or(self.dict.entry_weight(i));
+            if weight == 0 {
+                continue;
+            }
             items.push((
                 ExactEntry {
                     value: value.to_string(),
@@ -615,7 +801,7 @@ impl Engine {
         }
         let base_len = items.len();
         for e in self.user.for_jp(jp) {
-            if seen.contains(&(e.key.clone(), e.value.clone())) {
+            if e.weight == 0 || seen.contains(&(e.key.clone(), e.value.clone())) {
                 continue;
             }
             items.push((
@@ -794,7 +980,7 @@ impl Engine {
 pub fn normalize_input(input: &str) -> String {
     input
         .chars()
-        .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+        .filter(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == ';')
         .map(|c| c.to_ascii_lowercase())
         .collect()
 }
@@ -997,11 +1183,30 @@ mod tests {
             PhraseTable::from_symbol_text("fh\t※\t1\nfh\t→\t9\njt\t↑\t5\n"),
             Fzm::default(),
         );
-        // 自定义短语置顶
+        // 自定义短语置顶；备注 001 的位置排在无备注之前
         let res = engine.query("sfz", 10);
-        assert_eq!(res.candidates[0].value, "身份证");
+        assert_eq!(res.candidates[0].value, "身份证号");
         assert_eq!(res.candidates[0].source, CandidateSource::Custom);
-        assert_eq!(res.candidates[1].value, "身份证号");
+        assert_eq!(res.candidates[1].value, "身份证");
+        // 备注 000：自动上屏标记
+        let mut engine_auto = test_engine("zhong'guo\t中国\t500\n", UserDb::new());
+        engine_auto.set_phrase_tables(
+            PhraseTable::from_text("jh\t。\t000上屏句号\n"),
+            PhraseTable::default(),
+            Fzm::default(),
+        );
+        let res = engine_auto.query("jh", 10);
+        assert_eq!(res.candidates[0].value, "。");
+        assert_eq!(res.candidates[0].source, CandidateSource::CustomAuto);
+        // 备注含 `{}`：模拟按键
+        let mut engine_key = test_engine("zhong'guo\t中国\t500\n", UserDb::new());
+        engine_key.set_phrase_tables(
+            PhraseTable::from_text("ac\t{Enter}\t000{}回车\n"),
+            PhraseTable::default(),
+            Fzm::default(),
+        );
+        let res = engine_key.query("ac", 10);
+        assert_eq!(res.candidates[0].source, CandidateSource::CustomKey);
         // 符号命令：精确 key 与前缀
         let res = engine.query("\\fh", 10);
         assert_eq!(res.candidates[0].value, "→");

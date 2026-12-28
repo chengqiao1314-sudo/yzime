@@ -12,6 +12,89 @@ pub const DEFAULT_FOCUS_TEXT: u32 = 0x000D_0C07;
 pub const DEFAULT_CODE: u32 = 0x007E_E4C9;
 pub const DEFAULT_BORDER: u32 = 0x0044_4444;
 
+/// 输入方案可选项：(配置键, 显示名, 词典文件)。
+pub const SCHEME_CHOICES: &[(&str, &str, &str)] = &[
+    ("pinyin", "全拼", "pinyin.yzd"),
+    ("xhsp", "小鹤双拼", "pinyin.yzd"),
+    ("ziranma", "自然码双拼", "pinyin.yzd"),
+    ("microsoft", "微软双拼", "pinyin.yzd"),
+    ("sogou", "搜狗双拼", "pinyin.yzd"),
+    ("jiajia", "加加双拼", "pinyin.yzd"),
+    ("abc", "ABC 双拼", "pinyin.yzd"),
+    ("xiaoyue", "小月双拼", "pinyin.yzd"),
+    ("daniu", "大牛双拼", "pinyin.yzd"),
+    ("wubi98", "五笔 98", "wubi98.yzd"),
+    ("wubi86", "五笔 86", "wubi86.yzd"),
+    ("xiaohejm", "小鹤音形", "xiaohe.yzd"),
+    ("zhengma", "郑码", "zhengma.yzd"),
+    ("cangjie", "仓颉", "cangjie.yzd"),
+    ("xinshiji", "新世纪", "xinshiji.yzd"),
+    ("xingyi", "形意检字法", "xingyi.yzd"),
+    ("xiandaiwubi", "现代五笔", "xiandaiwubi.yzd"),
+    ("wubihua", "五笔画", "wubihua.yzd"),
+];
+
+/// 由配置键解析输入方案与词典文件（无法识别时回退全拼）。
+pub fn scheme_from_key(key: &str) -> (Scheme, &'static str) {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "xhsp" | "xiaohe" | "小鹤" | "小鹤双拼" => (Scheme::Xiaohe, "pinyin.yzd"),
+        "ziranma" | "自然码" | "自然码双拼" => (Scheme::Ziranma, "pinyin.yzd"),
+        "microsoft" | "微软" | "微软双拼" => (Scheme::Microsoft, "pinyin.yzd"),
+        "sogou" | "搜狗" | "搜狗双拼" => (Scheme::Sogou, "pinyin.yzd"),
+        "jiajia" | "加加" | "加加双拼" => (Scheme::Jiajia, "pinyin.yzd"),
+        "abc" | "abc双拼" => (Scheme::Abc, "pinyin.yzd"),
+        "xiaoyue" | "小月" | "小月双拼" => (Scheme::Xiaoyue, "pinyin.yzd"),
+        "daniu" | "大牛" | "大牛双拼" => (Scheme::Daniu, "pinyin.yzd"),
+        "wubi" | "wubi98" | "五笔" | "五笔98" => (Scheme::Wubi, "wubi98.yzd"),
+        "wubi86" | "五笔86" => (Scheme::Wubi, "wubi86.yzd"),
+        "xiaohejm" | "xiaohexingma" | "小鹤音形" => (Scheme::Wubi, "xiaohe.yzd"),
+        "zhengma" | "郑码" => (Scheme::Wubi, "zhengma.yzd"),
+        "cangjie" | "仓颉" => (Scheme::Wubi, "cangjie.yzd"),
+        "xinshiji" | "新世纪" => (Scheme::Wubi, "xinshiji.yzd"),
+        "xingyi" | "形意检字法" => (Scheme::Wubi, "xingyi.yzd"),
+        "xiandaiwubi" | "现代五笔" => (Scheme::Wubi, "xiandaiwubi.yzd"),
+        "wubihua" | "五笔画" => (Scheme::Wubi, "wubihua.yzd"),
+        _ => (Scheme::Pinyin, "pinyin.yzd"),
+    }
+}
+
+/// 由方案与词典文件得到配置键。
+pub fn scheme_key_of(scheme: Scheme, dict_file: &str) -> &'static str {
+    match scheme {
+        Scheme::Pinyin => "pinyin",
+        Scheme::Xiaohe => "xhsp",
+        Scheme::Ziranma => "ziranma",
+        Scheme::Microsoft => "microsoft",
+        Scheme::Sogou => "sogou",
+        Scheme::Jiajia => "jiajia",
+        Scheme::Abc => "abc",
+        Scheme::Xiaoyue => "xiaoyue",
+        Scheme::Daniu => "daniu",
+        Scheme::Wubi => {
+            let f = dict_file.to_ascii_lowercase();
+            if f == "wubi86.yzd" {
+                "wubi86"
+            } else if f == "xiaohe.yzd" {
+                "xiaohejm"
+            } else if f == "zhengma.yzd" {
+                "zhengma"
+            } else if f == "cangjie.yzd" {
+                "cangjie"
+            } else if f == "xinshiji.yzd" {
+                "xinshiji"
+            } else if f == "xingyi.yzd" {
+                "xingyi"
+            } else if f == "xiandaiwubi.yzd" {
+                "xiandaiwubi"
+            } else if f == "wubihua.yzd" {
+                "wubihua"
+            } else {
+                "wubi98"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub scheme: Scheme,
@@ -59,6 +142,10 @@ pub struct Config {
     pub show_float: bool,
     /// 显示系统托盘图标（本项目扩展键 `ShowTray`）
     pub show_tray: bool,
+    /// 形码四码无重码自动上屏（`FourCodeCommit`）
+    pub four_code_commit: bool,
+    /// 形码 `z` 引导临时拼音（`ZGuidePinyin`）
+    pub z_guide_pinyin: bool,
 }
 
 impl Default for Config {
@@ -92,6 +179,8 @@ impl Default for Config {
             border_width: 1,
             show_float: true,
             show_tray: true,
+            four_code_commit: false,
+            z_guide_pinyin: false,
         }
     }
 }
@@ -122,24 +211,9 @@ impl Config {
             match section.as_str() {
                 "settings" => match key.as_str() {
                     "inputscheme" => {
-                        match val.to_ascii_lowercase().as_str() {
-                            "xhsp" | "xiaohe" | "小鹤" | "小鹤双拼" => {
-                                cfg.scheme = Scheme::Xiaohe;
-                                cfg.dict_file = "pinyin.yzd".to_string();
-                            }
-                            "wubi" | "wubi98" | "五笔" | "五笔98" => {
-                                cfg.scheme = Scheme::Wubi;
-                                cfg.dict_file = "wubi98.yzd".to_string();
-                            }
-                            "wubi86" | "五笔86" => {
-                                cfg.scheme = Scheme::Wubi;
-                                cfg.dict_file = "wubi86.yzd".to_string();
-                            }
-                            _ => {
-                                cfg.scheme = Scheme::Pinyin;
-                                cfg.dict_file = "pinyin.yzd".to_string();
-                            }
-                        }
+                        let (scheme, dict) = scheme_from_key(val);
+                        cfg.scheme = scheme;
+                        cfg.dict_file = dict.to_string();
                     }
                     "mhy" => {
                         if val.chars().any(|c| c == '1') {
@@ -155,6 +229,8 @@ impl Config {
                     "fuzhuma" => cfg.fuzhuma = parse_bool(val),
                     "showfloat" => cfg.show_float = parse_bool(val),
                     "showtray" => cfg.show_tray = parse_bool(val),
+                    "fourcodecommit" => cfg.four_code_commit = parse_bool(val),
+                    "zguidepinyin" => cfg.z_guide_pinyin = parse_bool(val),
                     _ => {}
                 },
                 "guistyle" => match key.as_str() {
@@ -224,17 +300,7 @@ impl Config {
 
     /// 当前方案在 `Yzime.ini` 的 `Inputscheme` 取值。
     pub fn scheme_key(&self) -> &'static str {
-        match self.scheme {
-            Scheme::Pinyin => "pinyin",
-            Scheme::Xiaohe => "xhsp",
-            Scheme::Wubi => {
-                if self.dict_file.eq_ignore_ascii_case("wubi86.yzd") {
-                    "wubi86"
-                } else {
-                    "wubi98"
-                }
-            }
-        }
+        scheme_key_of(self.scheme, &self.dict_file)
     }
 
     /// 写回 `Data/Yzime.ini`：保留文件中的其它段落、键与注释，只就地更新（或补写）本程序管理的键。
@@ -263,6 +329,8 @@ impl Config {
                     ("Tofirst", bool_ini(self.tofirst)),
                     ("ShowFloat", bool_ini(self.show_float)),
                     ("ShowTray", bool_ini(self.show_tray)),
+                    ("FourCodeCommit", bool_ini(self.four_code_commit)),
+                    ("ZGuidePinyin", bool_ini(self.z_guide_pinyin)),
                 ],
             ),
             (

@@ -5,12 +5,15 @@
     python tools/export_shadow.py <影子Data目录> <输出目录>
 
 导出内容（仅依赖 Python 标准库 sqlite3）:
-    wubi98.tsv / wubi86.tsv  <- ciku.db 的 wubi98 / wubi86 表（key\tvalue\tweight）
-    customs.txt              <- ciku_extend.db 的 customs 表（key\tvalue\tcomment）
-    symbol.txt               <- ciku_extend.db 的 symbol 表（key\tvalue\tcomment）
+    pinyin.tsv               <- ciku.db 的 pinyin 表全量（key\tvalue\tweight）
+    wubi98.tsv / wubi86.tsv  <- ciku.db 的 wubi98 / wubi86 表
+    xiaohe.tsv / zhengma.tsv / cangjie.tsv / xinshiji.tsv /
+    xingyi.tsv / xiandaiwubi.tsv / wubihua.tsv <- ciku.db 其它形码表
+    English.tsv              <- ciku_extend.db 的 English 表（word\tword\tweight）
+    customs.txt / symbol.txt <- ciku_extend.db 的 customs / symbol 表
     @fzm.txt / @s2t.txt      <- 原样复制（若存在）
 
-之后可用 `yzdict build wubi98.tsv wubi98.yzd` 生成五笔词典。
+之后可用 `yzdict build <表>.tsv <表>.yzd` 生成词典。
 """
 
 import os
@@ -49,6 +52,33 @@ def export_table(db_path, table, out_path, columns):
         con.close()
 
 
+def export_english(db_path, out_path):
+    if not os.path.isfile(db_path):
+        print(f"跳过 English: 未找到 {db_path}")
+        return 0
+    con = sqlite3.connect(db_path)
+    try:
+        cur = con.cursor()
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='English'"
+        )
+        if not cur.fetchone():
+            print("跳过 English: 表中不存在")
+            return 0
+        n = 0
+        with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+            for key, weight in cur.execute("SELECT key, weight FROM English"):
+                word = "" if key is None else str(key).strip().lower()
+                if not word or not word.isascii() or not word.isalpha():
+                    continue
+                f.write(f"{word}\t{word}\t{int(weight or 0)}\n")
+                n += 1
+        print(f"导出 English: {n} 行 -> {out_path}")
+        return n
+    finally:
+        con.close()
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__)
@@ -59,13 +89,27 @@ def main():
     main_db = os.path.join(data_dir, "ciku.db")
     extend_db = os.path.join(data_dir, "ciku_extend.db")
 
-    for table in ("wubi98", "wubi86"):
+    main_tables = (
+        ("pinyin", "pinyin"),
+        ("wubi98", "wubi98"),
+        ("wubi86", "wubi86"),
+        ("xiaohe", "xiaohe"),
+        ("郑码", "zhengma"),
+        ("仓颉", "cangjie"),
+        ("新世纪", "xinshiji"),
+        ("形意检字法", "xingyi"),
+        ("现代五笔", "xiandaiwubi"),
+        ("五笔画", "wubihua"),
+    )
+    for table, name in main_tables:
         export_table(
             main_db,
             table,
-            os.path.join(out_dir, f"{table}.tsv"),
+            os.path.join(out_dir, f"{name}.tsv"),
             ("key", "value", "weight"),
         )
+    # 英语词库：English 表只有 key/weight 两列，value 取 key
+    export_english(extend_db, os.path.join(out_dir, "English.tsv"))
     for table in ("customs", "symbol"):
         export_table(
             extend_db,
@@ -73,7 +117,7 @@ def main():
             os.path.join(out_dir, f"{table}.txt"),
             ("key", "value", "comment"),
         )
-    for name in ("@fzm.txt", "@s2t.txt"):
+    for name in ("@fzm.txt", "@s2t.txt", "@notes.txt"):
         src = os.path.join(data_dir, name)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(out_dir, name))

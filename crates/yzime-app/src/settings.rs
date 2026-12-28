@@ -23,7 +23,7 @@ const ID_CANCEL: i32 = 202;
 const ID_LEXICON: i32 = 203;
 const ID_SKIN: i32 = 204;
 
-const CHECK_LABELS: [&str; 10] = [
+const CHECK_LABELS: [&str; 12] = [
     "简繁转换",
     "辅助码",
     "模糊音",
@@ -34,11 +34,13 @@ const CHECK_LABELS: [&str; 10] = [
     "一次到顶",
     "显示悬浮状态图标",
     "显示系统托盘图标",
+    "形码四码上屏",
+    "形码 z 引导拼音",
 ];
 
 /// 设置面板提交的表单数据（由主程序合并进当前 `Config` 并热重载）。
 pub struct SettingsForm {
-    /// 0=全拼 1=小鹤双拼 2=五笔98 3=五笔86
+    /// 对应 `config::SCHEME_CHOICES` 下标
     pub scheme_idx: usize,
     pub font_name: String,
     pub font_size: i32,
@@ -53,6 +55,8 @@ pub struct SettingsForm {
     pub tofirst: bool,
     pub show_float: bool,
     pub show_tray: bool,
+    pub four_code_commit: bool,
+    pub z_guide_pinyin: bool,
 }
 
 struct SettingsWin {
@@ -209,16 +213,15 @@ unsafe fn create(cfg: &Config) {
         s(200),
         font,
     );
-    for item in ["全拼", "小鹤双拼", "五笔 98", "五笔 86"] {
-        let w = wide(item);
+    let current_key = cfg.scheme_key();
+    let mut scheme_idx = 0usize;
+    for (i, (_, label, _)) in crate::config::SCHEME_CHOICES.iter().enumerate() {
+        let w = wide(label);
         SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        if crate::config::SCHEME_CHOICES[i].0 == current_key {
+            scheme_idx = i;
+        }
     }
-    let scheme_idx = match cfg.scheme_key() {
-        "xhsp" => 1usize,
-        "wubi98" => 2,
-        "wubi86" => 3,
-        _ => 0,
-    };
     SendMessageW(combo, CB_SETCURSEL, scheme_idx, 0);
 
     // 候选字体
@@ -286,10 +289,12 @@ unsafe fn create(cfg: &Config) {
         cfg.tofirst,
         cfg.show_float,
         cfg.show_tray,
+        cfg.four_code_commit,
+        cfg.z_guide_pinyin,
     ];
     for (i, label) in CHECK_LABELS.iter().enumerate() {
-        let col = i / 5;
-        let row = i % 5;
+        let col = i / 6;
+        let row = i % 6;
         let x = if col == 0 { s(24) } else { s(240) };
         let y = s(172 + row as i32 * 30);
         let h = add_ctl(
@@ -317,7 +322,7 @@ unsafe fn create(cfg: &Config) {
         (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
         ID_SAVE,
         s(38),
-        s(340),
+        s(364),
         s(84),
         s(28),
         font,
@@ -329,7 +334,7 @@ unsafe fn create(cfg: &Config) {
         (BS_PUSHBUTTON as u32) | WS_TABSTOP,
         ID_CANCEL,
         s(130),
-        s(340),
+        s(364),
         s(84),
         s(28),
         font,
@@ -341,7 +346,7 @@ unsafe fn create(cfg: &Config) {
         (BS_PUSHBUTTON as u32) | WS_TABSTOP,
         ID_SKIN,
         s(222),
-        s(340),
+        s(364),
         s(84),
         s(28),
         font,
@@ -353,7 +358,7 @@ unsafe fn create(cfg: &Config) {
         (BS_PUSHBUTTON as u32) | WS_TABSTOP,
         ID_LEXICON,
         s(314),
-        s(340),
+        s(364),
         s(108),
         s(28),
         font,
@@ -365,7 +370,7 @@ unsafe fn create(cfg: &Config) {
         0,
         0,
         s(24),
-        s(380),
+        s(404),
         s(414),
         s(20),
         font,
@@ -379,7 +384,7 @@ unsafe fn create(cfg: &Config) {
         left: 0,
         top: 0,
         right: s(460),
-        bottom: s(412),
+        bottom: s(436),
     };
     AdjustWindowRectEx(&mut rc, style, 0, 0);
     let ww = rc.right - rc.left;
@@ -456,6 +461,8 @@ unsafe fn on_save(hwnd: HWND) {
         tofirst: is_checked(hwnd, ID_CHK_BASE + 7),
         show_float: is_checked(hwnd, ID_CHK_BASE + 8),
         show_tray: is_checked(hwnd, ID_CHK_BASE + 9),
+        four_code_commit: is_checked(hwnd, ID_CHK_BASE + 10),
+        z_guide_pinyin: is_checked(hwnd, ID_CHK_BASE + 11),
     };
     match crate::apply_settings(form) {
         Ok(()) => {

@@ -23,6 +23,8 @@ fn main() -> ExitCode {
     let mut fuzzy = false;
     let mut limit: usize = 10;
     let mut bench: usize = 0;
+    let mut english = false;
+    let mut z_guide = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -48,13 +50,13 @@ fn main() -> ExitCode {
             }
             "--scheme" => {
                 i += 1;
-                scheme = match args.get(i).map(|s| s.as_str()) {
-                    Some("xhsp") | Some("xiaohe") => Scheme::Xiaohe,
-                    Some("wubi") | Some("wubi98") | Some("wubi86") => Scheme::Wubi,
-                    _ => Scheme::Pinyin,
-                };
+                scheme = yzime_core::scheme_from_arg(
+                    args.get(i).map(|s| s.as_str()).unwrap_or(""),
+                );
             }
             "--fuzzy" => fuzzy = true,
+            "--english" => english = true,
+            "--z-guide" => z_guide = true,
             "--limit" => {
                 i += 1;
                 limit = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(10);
@@ -102,6 +104,23 @@ fn main() -> ExitCode {
         scheme,
         if fuzzy { Fuzzy::common() } else { Fuzzy::none() },
     );
+    if english || z_guide {
+        let dir = dict_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if english {
+            if let Ok(d) = Dict::open(&dir.join("English.yzd")) {
+                engine.set_english_dict(Some(d));
+            }
+        }
+        if z_guide {
+            if let Ok(d) = Dict::open(&dir.join("pinyin.yzd")) {
+                engine.set_pinyin_dict(Some(d));
+                engine.set_z_guide(true);
+            }
+        }
+    }
     let s2t = if let Some(dir) = &data_dir {
         let customs = PhraseTable::load(&dir.join("customs.txt"));
         let symbols = PhraseTable::load_symbols(&dir.join("symbol.txt"));
@@ -125,6 +144,15 @@ fn main() -> ExitCode {
 
     for q in &queries {
         let t = Instant::now();
+        if english {
+            let cands = engine.query_english(q, limit);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            println!("英文输入: {}  耗时: {:.3}ms  候选: {}", q, ms, cands.len());
+            for (n, c) in cands.iter().enumerate() {
+                println!("  {:>2}. {}  [{} w={} {:?}]", n + 1, c.value, c.key, c.weight, c.source);
+            }
+            continue;
+        }
         let res = engine.query(q, limit);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         println!(

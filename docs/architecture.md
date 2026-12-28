@@ -75,14 +75,22 @@
 - 简拼：对 jp 做二分，直接取该 jp 下前 N 条（已按权重排序）。
 - 单字回退：在前缀范围中过滤 `value` 为单字符的条目。
 
-## 5. 输入状态机（M1）
+## 5. 输入状态机
 
 - 默认中文模式；`LShift` 单击切换中英；`CapsLock` 开启时字母直通。
-- 字母：进入/追加编码；`Backspace` 删除；`Esc` 清空。
+- 字母：按 `caret` 位置插入编码；`Backspace` 删除光标前字符；`Esc` 清空并退出临时英文模式。
+- 编码回改：`←/→` 移动光标（非末尾时编码行以 `|` 标示），`Ctrl+A-Z` 定位到该字母之后。
 - `Space`：首选上屏；无候选时上屏原始编码。
-- `Enter`：上屏原始编码。
+- `Enter`：上屏原始编码（英文临时模式下原样上屏当前字母）。
 - `1-9/0`：选择候选；`Up/Down` 移动选中；`PageUp/PageDown`、`-/=` 翻页。
-- 标点：有编码时先上屏首选再输出标点；中文模式输出全角标点（`，。；：！？` 等）。
+- 标点：有编码时先上屏首选再输出标点（标点顶屏）；中文模式按 `@punct.txt` 覆盖或默认全角，
+  英文临时模式输出半角 ASCII。
+- `'`：空编码进入/退出临时英文模式（`english_mode`）；输入中作为中文引号顶屏。
+- 英文临时模式：字母走 `Engine::query_english`（`English.yzd` 精确优先 + 前缀按词频排序），
+  无匹配回退 `Raw`；选中 `English`/`Raw` 直接上屏并退出模式，不参与学习/调频。
+- `Ctrl+=`：快捷造词（`KeyEvent::QuickWord`，预填当前编码，打开词条窗口）。
+- 输入中 `Ctrl+0-9`：置顶当前页候选（`Engine::promote_entry`，用户层权重设为同编码最高 +1）；
+  `Ctrl+Alt+0-9`：删除候选（`Engine::hide_entry`，用户层写权重 0 屏蔽标记，查询合并时跳过权重 0）。
 - 其它按键直通。
 - `Ctrl+Alt+F12` 启用/禁用；`Ctrl+Alt+Shift+Q` 退出。
 
@@ -121,9 +129,14 @@
 |---|---|---|
 | `@s2t.txt` | `简=繁[ 备选...]` | 简繁转换（`Traditional=1` 时输出按最长匹配转换） |
 | `@fzm.txt` | `字=码` | 辅助码（`fuzhuma=1`）；单字取全码，2~4 字取每字首码 |
-| `customs.txt` | `key\tvalue[\tcomment]` | 自定义短语，输入精确匹配时置顶显示 |
+| `@punct.txt` | `ASCII<TAB>输出文本` | 可选自定义中文标点；缺省用内置全角映射 |
+| `@notes.txt` | `字根<TAB>拆分·编码` | 影子字根拆分表（已随包，界面提示暂未接入） |
+| `customs.txt` | `key\tvalue[\tcomment]` | 自定义短语；备注位置编号排序、`000` 自动上屏、`{}` 模拟按键 |
 | `symbol.txt` | `key\tvalue\tcomment` | 符号表，`\` + 分类码查询（同 key 按 comment 数字降序） |
-| `wubi98.yzd` / `wubi86.yzd` | YZD1 词典 | 五笔方案词典（`Inputscheme=wubi98|wubi86`） |
+| `pinyin.yzd` | YZD1 词典 | 全拼/9 种双拼共用（24.01.23 `ciku.db` 全量 pinyin，2,203,402 条） |
+| `wubi98.yzd` / `wubi86.yzd` | YZD1 词典 | 五笔方案词典 |
+| `xiaohe.yzd` / `zhengma.yzd` / `cangjie.yzd` / `xinshiji.yzd` / `xingyi.yzd` / `xiandaiwubi.yzd` / `wubihua.yzd` | YZD1 词典 | 其他形码方案词典（`Scheme::Wubi` 通用形码路径） |
+| `English.yzd` | YZD1 词典 | 英文词库（`key=value=小写单词`，111,355 词），供 `'` 临时英文模式 |
 
 - 辅助码输入：`拼音\辅助码`（如 `zhongguo\ak`）；多字词按辅助码子序列匹配，单字按前缀匹配；无匹配时回退为不过滤。
   输入含 `\` 时单次选词也触发自学习判定（对应影子 `Learnfg+InStr(input,"\")>1`）。
@@ -131,9 +144,16 @@
 - 原始输入回退：查询结果为空且输入非空时（如英文 `rust` 无法按拼音解析），引擎追加一个 `Raw` 候选
   （`value`/`key` 为规范化输入，权重 0），保证候选窗不消失；选中 `Raw` 时直接上屏，不参与调频/自学习。
   符号命令（`\zzz` 无匹配）不回退，保持原有行为。
-- 五笔/形码：`Scheme::Wubi` 直接按编码查词典（精确优先，再补编码前缀），不做拼音解析与模糊音。
-- 导出工具 `tools/export_shadow.py` 从影子 `ciku.db`/`ciku_extend.db` 导出 `wubi98.tsv`、`wubi86.tsv`、
-  `customs.txt`、`symbol.txt`，并复制 `@fzm.txt`、`@s2t.txt`。
+- 多双拼方案（`yzime-core/pinyin.rs`）：`Scheme::{Xiaohe,Ziranma,Microsoft,Sogou,Jiajia,Abc,Xiaoyue,Daniu}`
+  通过 `parse_shuangpin_layout(input, layout)` 解析；各方案声母（zh/ch/sh）与韵母映射、零声母规则（首字母+末字母/首字母+韵母码/
+  `o`/`e` 引导键）按影子 `suanfa_pinyin.ahk` 移植；大牛支持多编码（如 zh=`a`/`o`、sh=`u`/`v`），微软/搜狗允许 `;` 作为 ing。
+- 形码：`Scheme::Wubi` 直接按编码查词典（精确优先，再补编码前缀），不做拼音解析与模糊音。
+  配置 `FourCodeCommit=1` 时编码满 4 码且唯一候选自动上屏；`ZGuidePinyin=1` 且已加载 `pinyin.yzd` 时，
+  形码输入以 `z` 开头会调用 `query_aux_pinyin` 用拼音词典查询剩余编码（候选来源 `ZPinyin`，选中直接上屏）。
+- 自定义短语备注：`comment_position` 取开头 3 位数字（`000` 自动上屏）；`comment_is_key_sim` 检测 `{}`，
+  命中时候选来源 `CustomKey`，主线程按 `{Enter}`/`{End}+{Home}{Del}` 等发送虚拟键；`{Func}`/`{Fast}`/AHK 暂不支持。
+- 导出工具 `tools/export_shadow.py` 从影子 `ciku.db`/`ciku_extend.db` 导出全量 `pinyin.tsv`、9 个形码 TSV、
+  `English.tsv`、`customs.txt`、`symbol.txt`，并复制 `@fzm.txt`、`@s2t.txt`、`@notes.txt`。
 
 ## 10. 状态图标与候选窗布局
 
@@ -154,10 +174,11 @@
 - 外观/皮肤窗口（`skin.rs`，设置面板「外观…」）：布局 Edit（`PadX`/`PadY`/`Gap`/`ItemPadX`/`RowPadY`/`RowGap`/`BorderWidth`）
   与 6 个颜色按钮（`ChooseColorW`，背景/文字/高亮背景/高亮文字/编码/边框），保存后经 `apply_config` 写回 `[GuiStyle]` 并重建候选窗；
   焦点在皮肤窗口内时钩子同样放行按键。
-- 可调项：输入方案（全拼/小鹤双拼/五笔 98/五笔 86）、候选字体、候选字号（10–48）、每页候选数（1–9）、
-  简繁转换、辅助码、模糊音、自学习、动态调频、重码词降频、字频固定、一次到顶、显示悬浮图标、显示托盘图标。
+- 可调项：输入方案（`SCHEME_CHOICES` 18 项：9 种拼音方案 + 9 种形码方案）、候选字体、候选字号（10–48）、每页候选数（1–9）、
+  简繁转换、辅助码、模糊音、自学习、动态调频、重码词降频、字频固定、一次到顶、显示悬浮图标、显示托盘图标、
+  形码四码上屏（`FourCodeCommit`）、形码 z 引导拼音（`ZGuidePinyin`）。
 - 保存（`Config::save_to`）：读取现有 `Data/Yzime.ini`，保留其它段落、键与注释，就地更新本程序管理的键
-  （`[Settings]`：`Inputscheme`/`Traditional`/`fuzhuma`/`mhy`/`Learning`/`Wordfrequency`/`decfre`/`fixedword`/`Tofirst`/`ShowFloat`/`ShowTray`；
+  （`[Settings]`：`Inputscheme`/`Traditional`/`fuzhuma`/`mhy`/`Learning`/`Wordfrequency`/`decfre`/`fixedword`/`Tofirst`/`ShowFloat`/`ShowTray`/`FourCodeCommit`/`ZGuidePinyin`；
   `[GuiStyle]`：`FontSize`/`ListNum`/`TextFont`/`BackgroundColor`/`TextColor`/`FocusBackColor`/`FocusColor`/`CodeColor`/`BorderColor`/`PadX`/`PadY`/`Gap`/`ItemPadX`/`RowGap`/`RowPadY`/`BorderWidth`），
   缺失的键补写到对应段落末尾，保留 BOM 与换行风格；颜色写为 `RRGGBB` 十六进制。
 - 热重载（`apply_settings` / `apply_config`）：`apply_settings` 仅把表单映射为完整 `Config` 后交给 `apply_config`，皮肤窗口也复用 `apply_config`：
@@ -171,8 +192,8 @@
 - 核心逻辑（`yzime-core/vocab.rs`）：
   - 文本解析：每行 `key\tvalue[\tweight]` 或 `key=value[=weight]`，忽略空行与 `#`/`;` 注释；
     缺少权重用默认权重（默认 5000），同一 `(key, value)` 保留较高权重。
-  - 编码规范化（`normalize_key`）：按当前方案把编码转为词库 key——全拼 `ceshi` → `ce'shi`，小鹤双拼转全拼 key，五笔保持原样；
-    无法解析的编码保持原样。
+  - 编码规范化（`normalize_key`）：按当前方案把编码转为词库 key——全拼 `ceshi` → `ce'shi`，9 种双拼按对应布局还原全拼 key，
+    形码保持原样；无法解析的编码保持原样。
   - 合并（`merge_entries`）：同一 `(key, value)` 保留较高权重；用户层已存在且权重更高则未变；
     基础词典已有且权重不低于导入值则跳过（避免把基础词库重复写入用户层）。
   - 整理（`organize_user`）：规范化 key/value、清理无效条目、按最低权重过滤、合并重复（保留高权重）。
@@ -185,9 +206,15 @@
   - 支持 UTF-8 / UTF-16LE / UTF-16BE 文本编码。
 - 入口：
   - CLI：`yzime-cli words --user <user.yzu> <import|import-db|organize|list|remove|export|stats>`，
-    支持 `--scheme pinyin|xhsp|wubi`、`--default-weight`、`--min-weight`、`--dry-run`、`--key`、`--limit`。
-  - 图形界面（`lexicon.rs`）：设置面板「词库管理…」打开；显示用户层路径与条数、列表（最多前 2000 条）、
-    按钮：导入文本/TSV、从 ciku.db 导入（表可选自动/pinyin/wubi98/wubi86/xiaohe）、整理、导出文本、删除选中、清空词库；
-    文件选择使用系统 `GetOpenFileNameW`/`GetSaveFileNameW`；焦点在词库窗口内时钩子放行按键。
+    支持 `--scheme pinyin|xhsp|ziranma|microsoft|sogou|jiajia|abc|xiaoyue|daniu|wubi98|wubi86|...`、`--default-weight`、`--min-weight`、`--dry-run`、`--key`、`--limit`。
+  - 图形界面（`lexicon.rs`）：设置面板「词库管理…」打开；显示用户层路径与条数、通配查找框（`*`/`?`/`%`/`_`）、
+    列表（最多前 2000 条）、按钮：导入文本/TSV、从 ciku.db 导入（表可选自动/pinyin/wubi98/wubi86/xiaohe）、整理、导出文本、
+    删除选中、清空词库、新建、编辑（双击列表同效）、撤销（最多 10 步快照）；写盘前 `push_undo` 记录完整用户层快照，
+    撤销经 `lexicon_restore_entries` 恢复。
+    文件选择使用系统 `GetOpenFileNameW`/`GetSaveFileNameW`；焦点在词库窗口/词条窗口内时钩子放行按键。
+  - 快捷造词/新建/编辑（`lexicon.rs` 的 `YzimeNativeWordEdit` 非模态窗口）：`Ctrl+=` 由主循环调用
+    `show_quick_create(prefill_key)`，保存走 `lexicon_upsert`（按当前方案 `normalize_key` 后写入用户层并热重载）。
   - 应用内热重载（`main.rs` 的 `commit_user` / `lexicon_*`）：在用户层副本上执行修改 → 先同步落盘当前状态 → 备份 →
     原子写入新状态（`AsyncSaver::save_and_wait` 等待写盘完成）→ `Engine::replace_user` 替换用户层并清空当前输入会话。
+- 用户层权重 0 作为删除/屏蔽标记：`Engine` 的精确/前缀/简拼合并都会跳过用户层权重 0，且对基础词典同 `(key,value)` 也跳过；
+  `promote_entry` 置顶为同编码最高权重 + 1。

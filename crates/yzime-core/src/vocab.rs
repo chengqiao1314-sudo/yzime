@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::pinyin::{parse_full, parse_shuangpin, Scheme};
+use crate::pinyin::{parse_full, parse_shuangpin_layout, Scheme};
 use crate::userdb::{UserDb, UserEntry};
 
 #[derive(Debug, Clone, Copy)]
@@ -33,17 +33,19 @@ impl Default for ImportOptions {
 /// 全拼按音节加 `'`（`ceshi` → `ce'shi`），小鹤双拼转全拼 key，五笔保持原样。
 pub fn normalize_key(scheme: Scheme, key: &str) -> String {
     let k = key.trim().to_ascii_lowercase();
-    match scheme {
-        Scheme::Pinyin => match parse_full(&k) {
+    if scheme == Scheme::Pinyin {
+        return match parse_full(&k) {
             Some(p) if p.complete => p.key_prefix(),
             _ => k,
-        },
-        Scheme::Xiaohe => match parse_shuangpin(&k) {
-            Some(p) if p.complete => p.key_prefix(),
-            _ => k,
-        },
-        Scheme::Wubi => k,
+        };
     }
+    if let Some(layout) = scheme.shuangpin_layout() {
+        return match parse_shuangpin_layout(&k, layout) {
+            Some(p) if p.complete => p.key_prefix(),
+            _ => k,
+        };
+    }
+    k
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

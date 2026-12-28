@@ -12,6 +12,28 @@ pub struct PhraseEntry {
     pub comment: String,
 }
 
+/// 影子自定义短语备注中的位置编号（前 3 位数字，缺省 999）。
+/// 位置 `000` 表示输入精确匹配后自动上屏。
+pub fn comment_position(comment: &str) -> u32 {
+    let digits: String = comment.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+    if digits.len() == 3 {
+        digits.parse::<u32>().unwrap_or(999)
+    } else {
+        999
+    }
+}
+
+/// 备注包含 `{}` 时表示模拟按键模式（如 `{Enter}`、`{End}+{Home}{Del}`）。
+pub fn comment_is_key_sim(comment: &str) -> bool {
+    comment.contains("{}")
+}
+
+/// 去掉备注开头的位置数字，返回展示用备注。
+pub fn comment_display(comment: &str) -> String {
+    let trimmed = comment.trim_start_matches(|c: char| c.is_ascii_digit());
+    trimmed.trim().to_string()
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PhraseTable {
     /// key 升序

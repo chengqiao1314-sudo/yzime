@@ -46,11 +46,9 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             "--scheme" => {
                 i += 1;
-                scheme = match args.get(i).map(|s| s.as_str()) {
-                    Some("xhsp") | Some("xiaohe") => Scheme::Xiaohe,
-                    Some("wubi") | Some("wubi98") | Some("wubi86") => Scheme::Wubi,
-                    _ => Scheme::Pinyin,
-                };
+                scheme = yzime_core::scheme_from_arg(
+                    args.get(i).map(|s| s.as_str()).unwrap_or(""),
+                );
             }
             "-h" | "--help" => {
                 print_help();

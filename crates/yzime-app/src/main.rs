@@ -16,7 +16,7 @@ mod tray;
 mod view;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ const TIMER_SAVE: usize = 1;
 /// 仅用于自动化测试：设置环境变量 `YZIME_TEST_INJECTED=1` 时接受注入按键。
 static ACCEPT_INJECTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum KeyEvent {
     Char(char),
     Backspace,
@@ -62,9 +62,20 @@ enum KeyEvent {
     Down,
     PageUp,
     PageDown,
-    Punct(char),
+    Punct(String),
     /// 非输入状态下 Backspace 撤销刚自学习的新词（按键本身仍透传）
     UndoLearn,
+    /// 编码回改：光标左/右移动
+    Left,
+    Right,
+    /// 编码回改：Ctrl+字母定位到该字母之后
+    MoveCaret(char),
+    /// 输入中 Ctrl+数字（置顶）/ Ctrl+Alt+数字（删除候选）
+    CtrlDigit(usize, bool),
+    /// 快捷造词（Ctrl+=）
+    QuickWord,
+    /// `'` 进入/退出临时英文模式
+    ToggleEnglish,
 }
 
 /// 一次输入会话内的选词记录（用于组词自学习）与最近学习词的可撤销信息。
@@ -133,6 +144,12 @@ struct AppState {
     enabled: bool,
     composing: bool,
     input: String,
+    /// 编码回改光标位置（字节下标，输入仅 ASCII）
+    caret: usize,
+    /// 临时英文模式（`'` 引导）
+    english_mode: bool,
+    /// 自定义中文标点映射（`Data/@punct.txt`，ASCII 字符 → 输出文本）
+    punct: HashMap<char, String>,
     candidates: Vec<Candidate>,
     page: usize,
     selected: usize,
@@ -162,6 +179,8 @@ thread_local! {
 impl AppState {
     fn clear(&mut self) {
         self.input.clear();
+        self.caret = 0;
+        self.english_mode = false;
         self.candidates.clear();
         self.page = 0;
         self.selected = 0;
@@ -169,8 +188,22 @@ impl AppState {
     }
 
     fn refresh_candidates(&mut self) {
-        let res = self.engine.query(&self.input, 100);
-        self.candidates = res.candidates;
+        if self.english_mode {
+            let mut cands = self.engine.query_english(&self.input, 100);
+            if cands.is_empty() && !self.input.is_empty() {
+                cands.push(Candidate {
+                    value: self.input.clone(),
+                    key: self.input.clone(),
+                    weight: 0,
+                    source: CandidateSource::Raw,
+                    rest_letters: 0,
+                });
+            }
+            self.candidates = cands;
+        } else {
+            let res = self.engine.query(&self.input, 100);
+            self.candidates = res.candidates;
+        }
         self.page = 0;
         self.selected = 0;
         self.composing = !self.input.is_empty();
@@ -231,15 +264,30 @@ impl AppState {
         let cand = self.candidates[idx.min(self.candidates.len() - 1)].clone();
         let text = cand.value.clone();
 
-        // 自定义短语 / 符号 / 原始输入回退：直接上屏，不参与调频与自学习
+        // 自定义短语（含 000 自动上屏）/ 符号 / 原始输入回退 / 英文词库 / z 引导拼音：
+        // 直接上屏，不参与调频与自学习
         if matches!(
             cand.source,
-            CandidateSource::Custom | CandidateSource::Symbol | CandidateSource::Raw
+            CandidateSource::Custom
+                | CandidateSource::CustomAuto
+                | CandidateSource::Symbol
+                | CandidateSource::Raw
+                | CandidateSource::English
+                | CandidateSource::ZPinyin
         ) {
             self.learn.abort();
             self.clear();
             self.dirty = true;
             return Some(text);
+        }
+
+        // 自定义短语模拟按键（备注含 `{}`）
+        if cand.source == CandidateSource::CustomKey {
+            self.learn.abort();
+            self.clear();
+            self.dirty = true;
+            send_key_spec(&text);
+            return None;
         }
 
         // 含 `\`（辅助码）时单次选词也触发学习
@@ -259,7 +307,8 @@ impl AppState {
         }
 
         // 记录本次会话的选词（组词自学习，仅拼音类方案）
-        let learnable = matches!(self.engine.scheme(), Scheme::Pinyin | Scheme::Xiaohe);
+        let learnable = self.engine.scheme() == Scheme::Pinyin
+            || self.engine.scheme().shuangpin_layout().is_some();
         if learnable {
             self.learn.push(&cand.key, &cand.value);
         }
@@ -268,6 +317,7 @@ impl AppState {
             let remaining = remaining_input(&self.input, cand.rest_letters);
             if !remaining.is_empty() {
                 self.input = remaining;
+                self.caret = self.input.len();
                 self.refresh_candidates();
                 self.dirty = true;
                 return Some(text);
@@ -369,7 +419,46 @@ impl AppState {
         if !self.enabled || !self.chinese {
             return false;
         }
-        if ctrl || alt || win {
+        // 组合键：快捷造词、候选置顶/删除、编码回改定位
+        if ctrl && !win {
+            if alt {
+                if (0x30..=0x39).contains(&vk)
+                    && self.composing
+                    && !self.candidates.is_empty()
+                {
+                    if down {
+                        let d = vk - 0x30;
+                        let n = if d == 0 { 10 } else { d as usize };
+                        self.push_event(KeyEvent::CtrlDigit(n, true));
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if vk == VK_OEM_PLUS as u32 {
+                if down {
+                    self.push_event(KeyEvent::QuickWord);
+                }
+                return true;
+            }
+            if (0x30..=0x39).contains(&vk) && self.composing && !self.candidates.is_empty() {
+                if down {
+                    let d = vk - 0x30;
+                    let n = if d == 0 { 10 } else { d as usize };
+                    self.push_event(KeyEvent::CtrlDigit(n, false));
+                }
+                return true;
+            }
+            if (0x41..=0x5A).contains(&vk) && self.composing && !self.input.is_empty() {
+                if down {
+                    let c = (b'a' + (vk - 0x41) as u8) as char;
+                    self.push_event(KeyEvent::MoveCaret(c));
+                }
+                return true;
+            }
+            return false;
+        }
+        if alt || win {
             return false;
         }
         // CapsLock 开启时字母直通（对应英文大写）
@@ -390,6 +479,24 @@ impl AppState {
                 // 反斜杠：辅助码分隔 / `\` 符号命令
                 if down {
                     self.push_event(KeyEvent::Char('\\'));
+                }
+                true
+            }
+            v if v == VK_OEM_7 as u32 => {
+                // `'`：空编码时进入/退出临时英文模式；输入中作为中文引号顶屏
+                if down {
+                    if self.english_mode {
+                        if self.input.is_empty() {
+                            self.push_event(KeyEvent::ToggleEnglish);
+                        } else {
+                            self.push_event(KeyEvent::Char('\''));
+                        }
+                    } else if self.input.is_empty() {
+                        self.push_event(KeyEvent::ToggleEnglish);
+                    } else {
+                        let ch = if shift { "“”" } else { "‘’" };
+                        self.push_event(KeyEvent::Punct(ch.to_string()));
+                    }
                 }
                 true
             }
@@ -432,7 +539,7 @@ impl AppState {
                 }
             }
             v if v == VK_ESCAPE as u32 => {
-                if self.composing {
+                if self.composing || self.english_mode {
                     if down {
                         self.push_event(KeyEvent::Esc);
                     }
@@ -447,6 +554,26 @@ impl AppState {
                         let d = vk - 0x30;
                         let n = if d == 0 { 10 } else { d as usize };
                         self.push_event(KeyEvent::Digit(n));
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            v if v == VK_LEFT as u32 => {
+                if self.composing {
+                    if down {
+                        self.push_event(KeyEvent::Left);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            v if v == VK_RIGHT as u32 => {
+                if self.composing {
+                    if down {
+                        self.push_event(KeyEvent::Right);
                     }
                     true
                 } else {
@@ -493,27 +620,35 @@ impl AppState {
                     false
                 }
             }
+            v if v == VK_OEM_1 as u32
+                && self.composing
+                && !self.english_mode
+                && matches!(
+                    self.engine.scheme(),
+                    Scheme::Microsoft | Scheme::Sogou
+                ) =>
+            {
+                // 微软/搜狗双拼用 `;` 表示 ing
+                if down {
+                    self.push_event(KeyEvent::Char(';'));
+                }
+                true
+            }
             v if v == VK_OEM_COMMA as u32
                 || v == VK_OEM_PERIOD as u32
                 || v == VK_OEM_1 as u32
                 || v == VK_OEM_2 as u32 =>
             {
                 if down {
-                    let ch = match vk {
-                        x if x == VK_OEM_COMMA as u32 => {
-                            if shift { '《' } else { '，' }
-                        }
-                        x if x == VK_OEM_PERIOD as u32 => {
-                            if shift { '》' } else { '。' }
-                        }
-                        x if x == VK_OEM_1 as u32 => {
-                            if shift { '：' } else { '；' }
-                        }
-                        _ => {
-                            if shift { '？' } else { '、' }
-                        }
+                    let (ascii, default_cn) = cn_punct(vk, shift);
+                    let text = if self.english_mode {
+                        ascii.to_string()
+                    } else if let Some(custom) = self.punct.get(&ascii) {
+                        custom.clone()
+                    } else {
+                        default_cn.to_string()
                     };
-                    self.push_event(KeyEvent::Punct(ch));
+                    self.push_event(KeyEvent::Punct(text));
                 }
                 true
             }
@@ -525,18 +660,136 @@ impl AppState {
     fn handle_event(&mut self, ev: KeyEvent) -> Option<String> {
         match ev {
             KeyEvent::Char(c) => {
-                self.input.push(c);
+                let pos = self.caret.min(self.input.len());
+                self.input.insert(pos, c);
+                self.caret = pos + c.len_utf8();
                 self.refresh_candidates();
                 self.dirty = true;
+                if !self.english_mode {
+                    // 自定义短语备注 000：精确匹配后自动上屏
+                    if self
+                        .candidates
+                        .first()
+                        .map(|c| {
+                            c.source == CandidateSource::CustomAuto
+                                || (c.source == CandidateSource::CustomKey
+                                    && c.weight == 1_000_000)
+                        })
+                        .unwrap_or(false)
+                    {
+                        return self.select_candidate(0);
+                    }
+                    // 形码四码无重码自动上屏
+                    if self.cfg.four_code_commit
+                        && self.engine.scheme().is_wubi()
+                        && self.input.len() == 4
+                        && self.candidates.len() == 1
+                    {
+                        return self.select_candidate(0);
+                    }
+                }
                 None
             }
             KeyEvent::Backspace => {
-                self.input.pop();
+                if self.caret > 0 {
+                    let prev = self.input[..self.caret]
+                        .char_indices()
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.input.remove(prev);
+                    self.caret = prev;
+                }
                 if self.input.is_empty() {
                     self.learn.abort();
                     self.clear();
                 } else {
                     self.refresh_candidates();
+                }
+                self.dirty = true;
+                None
+            }
+            KeyEvent::Left => {
+                if self.caret > 0 {
+                    self.caret = self.input[..self.caret]
+                        .char_indices()
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyEvent::Right => {
+                if self.caret < self.input.len() {
+                    let ch_len = self.input[self.caret..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(0);
+                    self.caret += ch_len;
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyEvent::MoveCaret(letter) => {
+                // 定位到当前光标之后该字母的下一个位置；找不到则从头查找
+                let tail = &self.input[self.caret.min(self.input.len())..];
+                let pos = tail
+                    .find(letter)
+                    .map(|i| self.caret + i + 1)
+                    .or_else(|| self.input.find(letter).map(|i| i + 1));
+                if let Some(p) = pos {
+                    self.caret = p;
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyEvent::CtrlDigit(n, alt) => {
+                let idx = self.page * self.cfg.page_size + (n.saturating_sub(1));
+                if n >= 1 && idx < self.candidates.len() {
+                    let cand = self.candidates[idx].clone();
+                    let editable = matches!(
+                        cand.source,
+                        CandidateSource::Exact
+                            | CandidateSource::Prefix
+                            | CandidateSource::Single
+                            | CandidateSource::Jianpin
+                    );
+                    if editable {
+                        let changed = if alt {
+                            self.engine.hide_entry(&cand.key, &cand.value)
+                        } else {
+                            self.engine.promote_entry(&cand.key, &cand.value)
+                        };
+                        if changed {
+                            self.sync_user_dirty();
+                            self.refresh_candidates();
+                            self.dirty = true;
+                        }
+                    }
+                }
+                None
+            }
+            KeyEvent::QuickWord => {
+                let prefill = self.input.clone();
+                self.learn.abort();
+                self.clear();
+                self.dirty = true;
+                crate::lexicon::show_quick_create(prefill);
+                None
+            }
+            KeyEvent::ToggleEnglish => {
+                if self.english_mode {
+                    self.clear();
+                } else {
+                    self.input.clear();
+                    self.caret = 0;
+                    self.candidates.clear();
+                    self.page = 0;
+                    self.selected = 0;
+                    self.composing = false;
+                    self.english_mode = true;
                 }
                 self.dirty = true;
                 None
@@ -610,12 +863,12 @@ impl AppState {
                 }
                 None
             }
-            KeyEvent::Punct(ch) => {
+            KeyEvent::Punct(text) => {
                 let mut prefix = String::new();
                 if !self.input.is_empty() {
                     if !self.candidates.is_empty() {
-                        if let Some(text) = self.select_current() {
-                            prefix.push_str(&text);
+                        if let Some(out) = self.select_current() {
+                            prefix.push_str(&out);
                         }
                     }
                     // 标点结束输入：剩余编码原样上屏，不继续学习
@@ -626,7 +879,7 @@ impl AppState {
                     self.clear();
                 }
                 self.dirty = true;
-                prefix.push(ch);
+                prefix.push_str(&text);
                 Some(prefix)
             }
             KeyEvent::UndoLearn => {
@@ -651,6 +904,158 @@ impl AppState {
 }
 
 /// 取原始编码末尾 `rest_letters` 个字母作为剩余编码。
+/// 默认标点映射：返回 (英文半角字符, 中文默认输出)。
+fn cn_punct(vk: u32, shift: bool) -> (char, &'static str) {
+    match vk {
+        x if x == VK_OEM_COMMA as u32 => {
+            if shift {
+                ('<', "《")
+            } else {
+                (',', "，")
+            }
+        }
+        x if x == VK_OEM_PERIOD as u32 => {
+            if shift {
+                ('>', "》")
+            } else {
+                ('.', "。")
+            }
+        }
+        x if x == VK_OEM_1 as u32 => {
+            if shift {
+                (':', "：")
+            } else {
+                (';', "；")
+            }
+        }
+        _ => {
+            if shift {
+                ('?', "？")
+            } else {
+                ('/', "、")
+            }
+        }
+    }
+}
+
+/// 加载自定义标点 `Data/@punct.txt`：每行 `ASCII字符<TAB>输出文本`。
+fn load_punct(path: &Path) -> HashMap<char, String> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let parts: Vec<&str> = if line.contains('\t') {
+            line.splitn(2, '\t').collect()
+        } else {
+            line.splitn(2, '=').collect()
+        };
+        if parts.len() < 2 {
+            continue;
+        }
+        let Some(k) = parts[0].trim().chars().next() else {
+            continue;
+        };
+        let v = parts[1].trim();
+        if !v.is_empty() {
+            map.insert(k, v.to_string());
+        }
+    }
+    map
+}
+
+/// 发送一组按键规格（自定义短语备注含 `{}`），支持 `{Enter}`、`{End}+{Home}{Del}` 等。
+fn send_key_spec(spec: &str) {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let token: String = chars[i + 1..i + 1 + end].iter().collect();
+                if let Some(vk) = key_token_vk(token.trim()) {
+                    send_vk(vk);
+                }
+                i = i + 1 + end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn key_token_vk(token: &str) -> Option<u16> {
+    let t = token.to_ascii_lowercase();
+    let vk = match t.as_str() {
+        "enter" | "return" => VK_RETURN,
+        "tab" => VK_TAB,
+        "esc" | "escape" => VK_ESCAPE,
+        "space" => VK_SPACE,
+        "backspace" | "bs" => VK_BACK,
+        "del" | "delete" => VK_DELETE,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "f1" => VK_F1,
+        "f2" => VK_F2,
+        "f3" => VK_F3,
+        "f4" => VK_F4,
+        "f5" => VK_F5,
+        "f6" => VK_F6,
+        "f7" => VK_F7,
+        "f8" => VK_F8,
+        "f9" => VK_F9,
+        "f10" => VK_F10,
+        "f11" => VK_F11,
+        "f12" => VK_F12,
+        _ => return None,
+    };
+    Some(vk)
+}
+
+fn send_vk(vk: u16) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
 fn remaining_input(input: &str, rest_letters: usize) -> String {
     let letters: Vec<char> = input
         .chars()
@@ -807,24 +1212,13 @@ pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
         return Ok(());
     };
     let mut new_cfg = old;
-    match form.scheme_idx {
-        1 => {
-            new_cfg.scheme = Scheme::Xiaohe;
-            new_cfg.dict_file = "pinyin.yzd".to_string();
-        }
-        2 => {
-            new_cfg.scheme = Scheme::Wubi;
-            new_cfg.dict_file = "wubi98.yzd".to_string();
-        }
-        3 => {
-            new_cfg.scheme = Scheme::Wubi;
-            new_cfg.dict_file = "wubi86.yzd".to_string();
-        }
-        _ => {
-            new_cfg.scheme = Scheme::Pinyin;
-            new_cfg.dict_file = "pinyin.yzd".to_string();
-        }
-    }
+    let choice_key = crate::config::SCHEME_CHOICES
+        .get(form.scheme_idx)
+        .map(|c| c.0)
+        .unwrap_or("pinyin");
+    let (scheme, dict_file) = crate::config::scheme_from_key(choice_key);
+    new_cfg.scheme = scheme;
+    new_cfg.dict_file = dict_file.to_string();
     new_cfg.font_name = form.font_name;
     new_cfg.font_size = form.font_size.clamp(10, 48);
     new_cfg.page_size = form.page_size.clamp(1, 9);
@@ -842,6 +1236,8 @@ pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
     new_cfg.tofirst = form.tofirst;
     new_cfg.show_float = form.show_float;
     new_cfg.show_tray = form.show_tray;
+    new_cfg.four_code_commit = form.four_code_commit;
+    new_cfg.z_guide_pinyin = form.z_guide_pinyin;
     apply_config(new_cfg)
 }
 
@@ -892,6 +1288,7 @@ pub fn apply_config(new_cfg: Config) -> Result<(), String> {
         } else if new_cfg.fuzzy != old.fuzzy {
             st.engine.set_fuzzy(new_cfg.fuzzy);
         }
+        st.engine.set_z_guide(new_cfg.z_guide_pinyin);
         if new_cfg.fuzhuma != old.fuzhuma {
             let fzm = if new_cfg.fuzhuma {
                 Fzm::load(&st.data_dir.join("@fzm.txt"))
@@ -1055,15 +1452,22 @@ pub fn lexicon_import_db(
         None => {
             let preferred = STATE
                 .with(|s| {
-                    s.borrow().as_ref().map(|st| match st.cfg.scheme {
-                        Scheme::Wubi => {
-                            if st.cfg.dict_file.eq_ignore_ascii_case("wubi86.yzd") {
-                                "wubi86"
-                            } else {
-                                "wubi98"
+                    s.borrow().as_ref().map(|st| {
+                        if st.cfg.scheme.is_wubi() {
+                            match st.cfg.dict_file.to_ascii_lowercase().as_str() {
+                                "wubi86.yzd" => "wubi86",
+                                "xiaohe.yzd" => "xiaohe",
+                                "zhengma.yzd" => "郑码",
+                                "cangjie.yzd" => "仓颉",
+                                "xinshiji.yzd" => "新世纪",
+                                "xingyi.yzd" => "形意检字法",
+                                "xiandaiwubi.yzd" => "现代五笔",
+                                "wubihua.yzd" => "五笔画",
+                                _ => "wubi98",
                             }
+                        } else {
+                            "pinyin"
                         }
-                        _ => "pinyin",
                     })
                 })
                 .unwrap_or("pinyin");
@@ -1141,6 +1545,50 @@ pub fn lexicon_remove(key: &str, value: &str) -> Result<String, String> {
             return Err(format!("未找到条目：{key}\t{value}"));
         }
         Ok((user, format!("已删除：{key}\t{value}")))
+    })
+}
+
+/// 读取完整用户层条目（词库窗口撤销快照使用）。
+pub fn lexicon_all_entries() -> Vec<UserEntry> {
+    STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|st| st.engine.user().entries().to_vec())
+            .unwrap_or_default()
+    })
+}
+
+/// 新增/修改单条用户词（快捷造词、词库窗口新建/编辑）。
+pub fn lexicon_upsert(key: &str, value: &str, weight: u32) -> Result<String, String> {
+    let key = key.trim().to_string();
+    let value = value.trim().to_string();
+    if key.is_empty() || value.is_empty() {
+        return Err("编码和词语不能为空。".to_string());
+    }
+    commit_user(move |current, engine| {
+        let key = yzime_core::vocab::normalize_key(engine.scheme(), &key);
+        if key.is_empty() {
+            return Err("编码无效。".to_string());
+        }
+        let mut user = current.clone();
+        let existed = user.get(&key, &value).is_some();
+        user.set(&key, &value, weight);
+        let msg = if existed {
+            format!("已更新：{key}\t{value}\t({weight})")
+        } else {
+            format!("已添加：{key}\t{value}\t({weight})")
+        };
+        Ok((user, msg))
+    })
+}
+
+/// 用撤销快照整体恢复用户层（写盘前自动备份）。
+pub fn lexicon_restore_entries(entries: Vec<UserEntry>) -> Result<String, String> {
+    commit_user(move |_, _| {
+        let mut user = UserDb::new();
+        let n = entries.len();
+        user.replace_all(entries);
+        Ok((user, format!("已撤销并恢复用户词库（{n} 条）。")))
     })
 }
 
@@ -1252,7 +1700,16 @@ fn refresh_view() {
             })
             .collect();
         let sel = st.selected.min(items.len().saturating_sub(1));
-        (st.input.clone(), items, sel)
+        // 编码回改时用 `|` 标示光标位置（光标在末尾时不显示）
+        let preedit = if st.caret != st.input.len() {
+            let mut s = st.input.clone();
+            let pos = st.caret.min(s.len());
+            s.insert(pos, '|');
+            s
+        } else {
+            st.input.clone()
+        };
+        (preedit, items, sel)
     });
     if items.is_empty() {
         CandView::hide();
@@ -1394,6 +1851,14 @@ fn main() {
         Fzm::default()
     };
     engine.set_phrase_tables(customs, symbols, fzm);
+    if let Ok(d) = Dict::open(&data_dir.join("English.yzd")) {
+        engine.set_english_dict(Some(d));
+    }
+    if let Ok(d) = Dict::open(&data_dir.join("pinyin.yzd")) {
+        engine.set_pinyin_dict(Some(d));
+    }
+    engine.set_z_guide(cfg.z_guide_pinyin);
+    let punct = load_punct(&data_dir.join("@punct.txt"));
     let s2t = if cfg.traditional {
         S2t::load(&data_dir.join("@s2t.txt"))
     } else {
@@ -1452,6 +1917,9 @@ fn main() {
             enabled: true,
             composing: false,
             input: String::new(),
+            caret: 0,
+            english_mode: false,
+            punct,
             candidates: Vec::new(),
             page: 0,
             selected: 0,
