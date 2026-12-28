@@ -141,6 +141,7 @@
 - 辅助码输入：`拼音\辅助码`（如 `zhongguo\ak`）；多字词按辅助码子序列匹配，单字按前缀匹配；无匹配时回退为不过滤。
   输入含 `\` 时单次选词也触发自学习判定（对应影子 `Learnfg+InStr(input,"\")>1`）。
 - 符号/命令：中文模式下 `\` + 字母进入符号查询，候选来源 `Symbol`，选中后直接上屏，不参与调频/自学习。
+- 词典工具：`yzdict build <tsv> <yzd>` 构建、`yzdict info <yzd>` 查看、`yzdict dump <yzd> <tsv>` 导出 `key\tvalue\tweight` 文本供编辑后重建。
 - 词频与排序：`yzdict build` 对影子 `ciku.db` 的小数权重四舍五入（`f64::round`）为 `u32`；
   `Engine::query` 完整编码只返回精确编码词条（权重降序，基础权重 0 保留末尾），不再追加更长前缀词；
   末尾不完整音节才做前缀匹配；多音节完整输入在精确候选后追加较短音节前缀词（带 `rest_letters`）；

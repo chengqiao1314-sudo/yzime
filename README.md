@@ -86,6 +86,11 @@ python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01
 # 构建词典（Inputscheme 取 wubi98/wubi86/zhengma/cangjie/... 或 pinyin/xhsp/ziranma/...）
 target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
 target/release/yzdict.exe build Data/English.tsv Data/English.yzd
+
+# .yzd 为二进制 mmap 词典：先 dump 成 TSV 再编辑/重建
+target/release/yzdict.exe dump Data/pinyin.yzd pinyin.tsv
+target/release/yzdict.exe build pinyin.tsv Data/pinyin.yzd
+target/release/yzdict.exe info Data/pinyin.yzd
 ```
 
 ### 可选：命令行管理用户词库（与图形界面共用同一套逻辑）

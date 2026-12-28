@@ -210,7 +210,7 @@ unsafe fn create() {
         ID_STATS,
         s(20),
         s(14),
-        s(580),
+        s(620),
         s(20),
         font,
     );
@@ -228,7 +228,19 @@ unsafe fn create() {
         s(160),
         font,
     );
-    for item in ["自动", "pinyin", "wubi98", "wubi86", "xiaohe"] {
+    for item in [
+        "自动",
+        "pinyin",
+        "wubi98",
+        "wubi86",
+        "xiaohe",
+        "郑码",
+        "仓颉",
+        "新世纪",
+        "形意检字法",
+        "现代五笔",
+        "五笔画",
+    ] {
         let w = wide(item);
         SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
     }
@@ -265,14 +277,14 @@ unsafe fn create() {
     SetWindowTextW(edit_min, wide("0").as_ptr());
 
     // 查找行（支持 * / ? 通配）
-    add_ctl(hwnd, "STATIC", "查找：", 0, 0, s(20), s(82), s(48), s(20), font);
+    add_ctl(hwnd, "STATIC", "查找：", 0, 0, s(24), s(82), s(48), s(20), font);
     let edit_search = add_ctl(
         hwnd,
         "EDIT",
         "",
         (ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
         ID_SEARCH,
-        s(68),
+        s(72),
         s(78),
         s(220),
         s(22),
@@ -285,23 +297,23 @@ unsafe fn create() {
         "支持 * ? 通配，留空显示全部",
         0,
         0,
-        s(300),
+        s(304),
         s(82),
-        s(300),
+        s(330),
         s(20),
         font,
     );
 
     let buttons: [(&str, i32, i32, i32, i32); 9] = [
-        ("导入文本/TSV…", ID_IMPORT_TXT, 20, 108, 118),
-        ("从 ciku.db 导入…", ID_IMPORT_DB, 134, 108, 130),
-        ("整理…", ID_ORGANIZE, 270, 108, 64),
-        ("导出文本…", ID_EXPORT, 340, 108, 88),
-        ("删除选中", ID_DELETE, 434, 108, 74),
-        ("清空词库", ID_CLEAR, 514, 108, 66),
-        ("新建", ID_ADD, 20, 142, 60),
-        ("编辑", ID_EDIT, 86, 142, 60),
-        ("撤销", ID_UNDO, 152, 142, 60),
+        ("导入文本/TSV…", ID_IMPORT_TXT, 24, 108, 122),
+        ("从 ciku.db 导入…", ID_IMPORT_DB, 156, 108, 136),
+        ("整理…", ID_ORGANIZE, 302, 108, 64),
+        ("导出文本…", ID_EXPORT, 376, 108, 92),
+        ("删除选中", ID_DELETE, 478, 108, 78),
+        ("清空词库", ID_CLEAR, 566, 108, 70),
+        ("新建", ID_ADD, 24, 142, 62),
+        ("编辑", ID_EDIT, 96, 142, 62),
+        ("撤销", ID_UNDO, 168, 142, 62),
     ];
     for (label, id, x, y, w) in buttons {
         add_ctl(
@@ -323,9 +335,9 @@ unsafe fn create() {
         "双击条目可编辑；写盘前自动备份为 user.yzu.bak。",
         0,
         0,
-        s(222),
+        s(240),
         s(146),
-        s(360),
+        s(396),
         s(20),
         font,
     );
@@ -336,14 +348,14 @@ unsafe fn create() {
         "",
         (LBS_NOTIFY as u32) | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
         ID_LIST,
-        s(20),
+        s(24),
         s(176),
-        s(580),
+        s(612),
         s(286),
         font,
     );
 
-    add_ctl(hwnd, "STATIC", "", 0, ID_RESULT, s(20), s(472), s(580), s(38), font);
+    add_ctl(hwnd, "STATIC", "", 0, ID_RESULT, s(24), s(472), s(612), s(38), font);
 
     LEXICON.with(|st| {
         *st.borrow_mut() = Some(LexiconWin {
@@ -358,7 +370,7 @@ unsafe fn create() {
     let mut rc = RECT {
         left: 0,
         top: 0,
-        right: s(620),
+        right: s(660),
         bottom: s(524),
     };
     AdjustWindowRectEx(&mut rc, style, 0, 0);
@@ -586,6 +598,12 @@ unsafe fn import_db_flow(hwnd: HWND) {
         2 => Some("wubi98"),
         3 => Some("wubi86"),
         4 => Some("xiaohe"),
+        5 => Some("郑码"),
+        6 => Some("仓颉"),
+        7 => Some("新世纪"),
+        8 => Some("形意检字法"),
+        9 => Some("现代五笔"),
+        10 => Some("五笔画"),
         _ => None,
     };
     let Some(path) = open_file_dialog(

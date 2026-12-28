@@ -192,7 +192,7 @@ Data/
 - 「新建」「编辑」：手动增改 `编码 / 词语 / 权重`（编码按当前方案自动规范化），双击列表条目也可编辑；
 - 「撤销」：撤销最近 10 次操作（导入、整理、删除、清空、新建/编辑），恢复前自动备份；
 - 「导入文本」：支持 `key\tvalue[\tweight]` 或 `key=value[=weight]`，可设置默认权重；
-- 「导入 ciku.db」：选择影子 `Data/ciku.db`，可选表 `pinyin`/`wubi98`/`wubi86`/`xiaohe`，可设最低权重；
+- 「导入 ciku.db」：选择影子 `Data/ciku.db`，可选表 `自动`/`pinyin`/`wubi98`/`wubi86`/`xiaohe`/`郑码`/`仓颉`/`新世纪`/`形意检字法`/`现代五笔`/`五笔画`，可设最低权重；
 - 「整理」：按最低权重过滤、清理无效编码、合并重复；
 - 「导出」：导出为 TSV 文本；
 - 「删除选中」/「清空」：清空有二次确认；
@@ -221,10 +221,26 @@ yzime-cli.exe words --user Data/user.yzu stats
   英文查询加 `--english`（读取同目录 `English.yzd`）；形码 `z` 引导拼音加 `--z-guide`。
 - 构建/查看词典：`yzdict.exe build <词库文本> Data/pinyin.yzd`、`yzdict.exe info Data/pinyin.yzd`。
 
-### 6.5 替换内置词典
+### 6.5 修改/替换内置词典（`.yzd` 怎么打开）
 
-用 `yzdict build <新的影子词库文本> Data/pinyin.yzd` 重新生成并覆盖对应 `.yzd` 后重启输入法即可；
-`yzdict` 同时支持 `拼音\t汉字\t权重` 与 `拼音=汉字=权重` 两种行格式。
+`.yzd` 是本项目自定义的**二进制 mmap 词典**（文件头 `YZD1`），不是文本文件，记事本/Excel 不能直接打开修改。
+日常增删改词**不需要动 `.yzd`**，推荐用「词库管理…」或 `Ctrl+=` 写入用户层 `Data/user.yzu`（权重高者覆盖基础词典，权重 0 屏蔽）。
+
+如果确实要修改基础词典本身：
+
+```bash
+# 1. 把 .yzd 导出为可编辑的 TSV 文本（编码<TAB>词语<TAB>权重）
+yzdict.exe dump Data/pinyin.yzd pinyin.tsv
+
+# 2. 用记事本 / VS Code / Excel 编辑 pinyin.tsv（UTF-8，每行 编码<TAB>词语<TAB>权重）
+
+# 3. 重新构建并覆盖原词典，重启输入法
+yzdict.exe build pinyin.tsv Data/pinyin.yzd
+yzdict.exe info Data/pinyin.yzd
+```
+
+`yzdict` 同时支持 `拼音\t汉字\t权重` 与 `拼音=汉字=权重` 两种行格式；同 `(编码, 词语)` 去重取最高权重，
+小数权重会四舍五入取整。注意拼音词典的编码必须带音节分隔（`zhong'guo`），全拼文本可先交给词库导入自动规范化。
 
 ## 7. 常见问题
 
