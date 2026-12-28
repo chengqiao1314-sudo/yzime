@@ -1,0 +1,602 @@
+//! 词库管理窗口：查看/删除用户层条目，导入文本/TSV 与影子 ciku.db，整理与导出。
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::view::{wide, work_area};
+use yzime_core::UserEntry;
+
+/// 列表最多显示的条目数（避免超大用户层拖慢窗口）。
+pub const MAX_LIST: usize = 2000;
+
+const CLASS_NAME: &str = "YzimeNativeLexicon";
+
+const ID_STATS: i32 = 300;
+const ID_LIST: i32 = 301;
+const ID_TABLE: i32 = 302;
+const ID_DEFAULT_WEIGHT: i32 = 303;
+const ID_MIN_WEIGHT: i32 = 304;
+const ID_IMPORT_TXT: i32 = 311;
+const ID_IMPORT_DB: i32 = 312;
+const ID_ORGANIZE: i32 = 313;
+const ID_EXPORT: i32 = 314;
+const ID_DELETE: i32 = 315;
+const ID_CLEAR: i32 = 316;
+const ID_RESULT: i32 = 317;
+
+pub struct LexiconSnapshot {
+    pub user_path: PathBuf,
+    pub total: usize,
+    pub entries: Vec<UserEntry>,
+}
+
+struct LexiconWin {
+    hwnd: HWND,
+    font: HFONT,
+    entries: Vec<UserEntry>,
+}
+
+thread_local! {
+    static LEXICON: RefCell<Option<LexiconWin>> = const { RefCell::new(None) };
+}
+
+fn mul_div(a: i32, b: i32, c: i32) -> i32 {
+    ((a as i64 * b as i64 + (c as i64) / 2) / c as i64) as i32
+}
+
+/// 当前焦点是否在词库管理窗口内（在其内打字时钩子必须放行按键）。
+pub fn owns_foreground() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        return false;
+    }
+    LEXICON.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|w| fg == w.hwnd || unsafe { IsChild(w.hwnd, fg) != 0 })
+            .unwrap_or(false)
+    })
+}
+
+/// 打开词库管理窗口（已打开则前置）。
+pub fn show() {
+    let existing = LEXICON.with(|s| s.borrow().as_ref().map(|w| w.hwnd));
+    if let Some(hwnd) = existing {
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    unsafe {
+        create();
+    }
+}
+
+unsafe fn add_ctl(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: u32,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: HFONT,
+) -> HWND {
+    let cls = wide(class);
+    let txt = wide(text);
+    let hwnd = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        txt.as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        (id as usize) as HMENU,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null(),
+    );
+    if !hwnd.is_null() && !font.is_null() {
+        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+    }
+    hwnd
+}
+
+unsafe fn create() {
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide(CLASS_NAME);
+    let icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(lexicon_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon,
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: icon,
+    };
+    let atom = RegisterClassExW(&wc);
+    if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return;
+    }
+    let style = WS_CAPTION | WS_SYSMENU;
+    let hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        cls.as_ptr(),
+        wide("影子输入法 - 词库管理").as_ptr(),
+        style,
+        0,
+        0,
+        100,
+        100,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let s = |v: i32| mul_div(v, dpi as i32, 96);
+    let face = wide("Microsoft YaHei UI");
+    let font = CreateFontW(
+        -s(14),
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        face.as_ptr(),
+    );
+
+    add_ctl(
+        hwnd,
+        "STATIC",
+        "用户词库：",
+        0,
+        ID_STATS,
+        s(20),
+        s(14),
+        s(580),
+        s(20),
+        font,
+    );
+
+    add_ctl(hwnd, "STATIC", "影子表：", 0, 0, s(20), s(46), s(60), s(20), font);
+    let combo = add_ctl(
+        hwnd,
+        "COMBOBOX",
+        "",
+        (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        ID_TABLE,
+        s(82),
+        s(42),
+        s(112),
+        s(160),
+        font,
+    );
+    for item in ["自动", "pinyin", "wubi98", "wubi86", "xiaohe"] {
+        let w = wide(item);
+        SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+    }
+    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+
+    add_ctl(hwnd, "STATIC", "导入默认权重：", 0, 0, s(208), s(46), s(96), s(20), font);
+    let edit_def = add_ctl(
+        hwnd,
+        "EDIT",
+        "",
+        (ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_DEFAULT_WEIGHT,
+        s(306),
+        s(42),
+        s(56),
+        s(22),
+        font,
+    );
+    SetWindowTextW(edit_def, wide("5000").as_ptr());
+
+    add_ctl(hwnd, "STATIC", "整理最低权重：", 0, 0, s(374), s(46), s(96), s(20), font);
+    let edit_min = add_ctl(
+        hwnd,
+        "EDIT",
+        "",
+        (ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_MIN_WEIGHT,
+        s(472),
+        s(42),
+        s(56),
+        s(22),
+        font,
+    );
+    SetWindowTextW(edit_min, wide("0").as_ptr());
+
+    let buttons: [(&str, i32, i32, i32); 6] = [
+        ("导入文本/TSV…", ID_IMPORT_TXT, 20, 118),
+        ("从 ciku.db 导入…", ID_IMPORT_DB, 146, 130),
+        ("整理…", ID_ORGANIZE, 284, 64),
+        ("导出文本…", ID_EXPORT, 356, 88),
+        ("删除选中", ID_DELETE, 452, 74),
+        ("清空词库", ID_CLEAR, 534, 66),
+    ];
+    for (label, id, x, w) in buttons {
+        add_ctl(
+            hwnd,
+            "BUTTON",
+            label,
+            (BS_PUSHBUTTON as u32) | WS_TABSTOP,
+            id,
+            s(x),
+            s(78),
+            s(w),
+            s(28),
+            font,
+        );
+    }
+
+    add_ctl(
+        hwnd,
+        "STATIC",
+        "导入会合并进用户层（同词取高权重；基础词典已有的跳过），写盘前自动备份为 user.yzu.bak。",
+        0,
+        0,
+        s(20),
+        s(114),
+        s(580),
+        s(20),
+        font,
+    );
+
+    add_ctl(
+        hwnd,
+        "LISTBOX",
+        "",
+        (LBS_NOTIFY as u32) | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
+        ID_LIST,
+        s(20),
+        s(138),
+        s(580),
+        s(322),
+        font,
+    );
+
+    add_ctl(hwnd, "STATIC", "", 0, ID_RESULT, s(20), s(468), s(580), s(38), font);
+
+    LEXICON.with(|st| {
+        *st.borrow_mut() = Some(LexiconWin {
+            hwnd,
+            font,
+            entries: Vec::new(),
+        });
+    });
+    refresh(hwnd);
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: s(620),
+        bottom: s(522),
+    };
+    AdjustWindowRectEx(&mut rc, style, 0, 0);
+    let ww = rc.right - rc.left;
+    let wh = rc.bottom - rc.top;
+    let (mut x, mut y) = (0, 0);
+    if let Some((left, top, right, bottom)) = work_area(0, 0) {
+        x = left + ((right - left) - ww) / 2;
+        y = top + ((bottom - top) - wh) / 2;
+    }
+    SetWindowPos(hwnd, HWND_TOP, x, y, ww, wh, SWP_NOACTIVATE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
+
+unsafe fn get_text(hwnd: HWND, id: i32) -> String {
+    let h = GetDlgItem(hwnd, id);
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = vec![0u16; 512];
+    let len = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+unsafe fn set_text(hwnd: HWND, id: i32, text: &str) {
+    let h = GetDlgItem(hwnd, id);
+    if !h.is_null() {
+        SetWindowTextW(h, wide(text).as_ptr());
+    }
+}
+
+unsafe fn parse_weight_edit(hwnd: HWND, id: i32, name: &str) -> Option<u32> {
+    match get_text(hwnd, id).trim().parse::<u32>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            error_box(hwnd, &format!("{name}需为非负整数。"));
+            None
+        }
+    }
+}
+
+unsafe fn error_box(hwnd: HWND, msg: &str) {
+    MessageBoxW(
+        hwnd,
+        wide(msg).as_ptr(),
+        wide("词库管理").as_ptr(),
+        MB_OK | MB_ICONWARNING,
+    );
+}
+
+unsafe fn refresh(hwnd: HWND) {
+    let Some(snap) = crate::lexicon_snapshot() else {
+        return;
+    };
+    let lb = GetDlgItem(hwnd, ID_LIST);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    for e in &snap.entries {
+        let line = format!("{}    {}    ({})", e.key, e.value, e.weight);
+        let w = wide(&line);
+        SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+    }
+    let stats = if snap.total > snap.entries.len() {
+        format!(
+            "用户词库：{}（共 {} 条，列表显示前 {} 条）",
+            snap.user_path.display(),
+            snap.total,
+            snap.entries.len()
+        )
+    } else {
+        format!(
+            "用户词库：{}（共 {} 条）",
+            snap.user_path.display(),
+            snap.total
+        )
+    };
+    set_text(hwnd, ID_STATS, &stats);
+    LEXICON.with(|s| {
+        if let Some(w) = s.borrow_mut().as_mut() {
+            w.entries = snap.entries;
+        }
+    });
+}
+
+fn wide_filter(filter: &str) -> Vec<u16> {
+    filter.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn open_file_dialog(hwnd: HWND, title: &str, filter: &str) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    let filter_w = wide_filter(filter);
+    let title_w = wide(title);
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+unsafe fn save_file_dialog(
+    hwnd: HWND,
+    title: &str,
+    filter: &str,
+    default_name: &str,
+    def_ext: &str,
+) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    let name_w = wide(default_name);
+    let n = name_w.len().min(buf.len());
+    buf[..n].copy_from_slice(&name_w[..n]);
+    let filter_w = wide_filter(filter);
+    let title_w = wide(title);
+    let ext_w = wide(def_ext);
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.lpstrDefExt = ext_w.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if GetSaveFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+unsafe fn import_text_flow(hwnd: HWND) {
+    let Some(default_weight) = parse_weight_edit(hwnd, ID_DEFAULT_WEIGHT, "导入默认权重") else {
+        return;
+    };
+    let Some(min_weight) = parse_weight_edit(hwnd, ID_MIN_WEIGHT, "整理最低权重") else {
+        return;
+    };
+    let Some(path) = open_file_dialog(
+        hwnd,
+        "选择词库文本（UTF-8，TSV 或 key=value=weight）",
+        "词库文本 (*.txt;*.tsv)\0*.txt;*.tsv\0所有文件 (*.*)\0*.*\0",
+    ) else {
+        return;
+    };
+    match crate::lexicon_import_text(&path, default_weight, min_weight) {
+        Ok(msg) => {
+            set_text(hwnd, ID_RESULT, &msg);
+            refresh(hwnd);
+        }
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe fn import_db_flow(hwnd: HWND) {
+    let Some(min_weight) = parse_weight_edit(hwnd, ID_MIN_WEIGHT, "整理最低权重") else {
+        return;
+    };
+    let table_idx = SendMessageW(GetDlgItem(hwnd, ID_TABLE), CB_GETCURSEL, 0, 0);
+    let table = match table_idx {
+        1 => Some("pinyin"),
+        2 => Some("wubi98"),
+        3 => Some("wubi86"),
+        4 => Some("xiaohe"),
+        _ => None,
+    };
+    let Some(path) = open_file_dialog(
+        hwnd,
+        "选择影子词库数据库（ciku.db）",
+        "SQLite 数据库 (*.db)\0*.db\0所有文件 (*.*)\0*.*\0",
+    ) else {
+        return;
+    };
+    match crate::lexicon_import_db(&path, table, min_weight) {
+        Ok(msg) => {
+            set_text(hwnd, ID_RESULT, &msg);
+            refresh(hwnd);
+        }
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe fn organize_flow(hwnd: HWND) {
+    let Some(min_weight) = parse_weight_edit(hwnd, ID_MIN_WEIGHT, "整理最低权重") else {
+        return;
+    };
+    match crate::lexicon_organize(min_weight) {
+        Ok(msg) => {
+            set_text(hwnd, ID_RESULT, &msg);
+            refresh(hwnd);
+        }
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe fn export_flow(hwnd: HWND) {
+    let Some(path) = save_file_dialog(
+        hwnd,
+        "导出用户词库",
+        "词库文本 (*.txt;*.tsv)\0*.txt;*.tsv\0所有文件 (*.*)\0*.*\0",
+        "user-export.txt",
+        "txt",
+    ) else {
+        return;
+    };
+    match crate::lexicon_export(&path) {
+        Ok(msg) => set_text(hwnd, ID_RESULT, &msg),
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe fn delete_flow(hwnd: HWND) {
+    let lb = GetDlgItem(hwnd, ID_LIST);
+    let sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    if sel < 0 {
+        error_box(hwnd, "请先在列表中选中要删除的条目。");
+        return;
+    }
+    let entry = LEXICON.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|w| w.entries.get(sel as usize).cloned())
+    });
+    let Some(entry) = entry else {
+        return;
+    };
+    match crate::lexicon_remove(&entry.key, &entry.value) {
+        Ok(msg) => {
+            set_text(hwnd, ID_RESULT, &msg);
+            refresh(hwnd);
+        }
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe fn clear_flow(hwnd: HWND) {
+    let ans = MessageBoxW(
+        hwnd,
+        wide("确定清空用户词库？\n清空前会自动备份为 user.yzu.bak。").as_ptr(),
+        wide("词库管理").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if ans != IDYES {
+        return;
+    }
+    match crate::lexicon_clear() {
+        Ok(msg) => {
+            set_text(hwnd, ID_RESULT, &msg);
+            refresh(hwnd);
+        }
+        Err(e) => error_box(hwnd, &e),
+    }
+}
+
+unsafe extern "system" fn lexicon_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            if code == BN_CLICKED {
+                match id {
+                    ID_IMPORT_TXT => import_text_flow(hwnd),
+                    ID_IMPORT_DB => import_db_flow(hwnd),
+                    ID_ORGANIZE => organize_flow(hwnd),
+                    ID_EXPORT => export_flow(hwnd),
+                    ID_DELETE => delete_flow(hwnd),
+                    ID_CLEAR => clear_flow(hwnd),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            LEXICON.with(|st| {
+                if let Some(w) = st.borrow_mut().take() {
+                    if !w.font.is_null() {
+                        DeleteObject(w.font as HGDIOBJ);
+                    }
+                }
+            });
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

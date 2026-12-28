@@ -28,6 +28,11 @@
 - 五笔方案（`Inputscheme=wubi98|wubi86`，词典 `Data/wubi98.yzd` / `wubi86.yzd`）
 - 常用设置面板（悬浮/托盘右键「设置…」）：方案、候选字体/字号、每页候选数、简繁/辅助码/模糊音、
   自学习/动态调频/重码降频/字频固定/一次到顶、悬浮与托盘图标显隐；保存写回 `Data/Yzime.ini` 并热重载（无需重启）
+- 词库管理（设置面板「词库管理…」窗口 + `yzime-cli words` 子命令）：
+  - 导入文本/TSV（`key\tvalue[\tweight]` 或 `key=value[=weight]`）与影子 `ciku.db`（内置纯 Rust 只读 SQLite 解析，无第三方依赖）；
+  - 按当前方案规范化编码（`ceshi` → `ce'shi`），合并进用户层 `Data/user.yzu`：同词取高权重，基础词典已有且权重不低于导入值的跳过；
+  - 整理：清理无效/低权重条目、合并重复；查看/删除用户层条目、导出 TSV；写盘前自动备份 `user.yzu.bak`，临时文件 + rename 原子替换；
+  - 导入/整理/删除后热重载引擎（无需重启）
 - 词库导出工具 `tools/export_shadow.py`（影子 SQLite 表 → 文本/TSV）
 
 后续阶段见 [docs/architecture.md](docs/architecture.md)。
@@ -38,7 +43,7 @@
 |---|---|
 | `crates/yzime-dict` | 词典格式、构建工具 `yzdict`、mmap 读取与索引 |
 | `crates/yzime-core` | 拼音/双拼解析、模糊音、候选引擎 |
-| `crates/yzime-cli` | 命令行查询/基准工具 |
+| `crates/yzime-cli` | 命令行查询/基准/词库管理（`words` 子命令）工具 |
 | `crates/yzime-app` | Win32 输入法主程序 |
 | `docs/` | 架构设计与影子兼容性说明 |
 | `data/` | 本地词库与生成的 `.yzd`（不提交） |
@@ -70,6 +75,25 @@ python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01
 target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
 ```
 
+### 可选：命令行管理用户词库（与图形界面共用同一套逻辑）
+
+```bash
+# 导入文本/TSV 到用户层（默认权重 5000，编码按拼音规范化）
+target/release/yzime-cli.exe words --user Data/user.yzu import my-words.tsv
+
+# 从影子 ciku.db 导入指定表（如 wubi98 / pinyin），只保留权重 ≥ 20 的条目
+target/release/yzime-cli.exe words --user Data/user.yzu import-db "D:/.../Data/ciku.db" wubi98 --min-weight 20
+
+# 整理用户层（清理低权重/无效/重复）、查看、删除、导出
+target/release/yzime-cli.exe words --user Data/user.yzu organize --min-weight 100
+target/release/yzime-cli.exe words --user Data/user.yzu list --key zhong --limit 20
+target/release/yzime-cli.exe words --user Data/user.yzu remove "zhong'guo" 中国
+target/release/yzime-cli.exe words --user Data/user.yzu export user-export.tsv
+```
+
+> 写入前会自动备份原 `user.yzu` 为 `user.yzu.bak`，再以临时文件 + rename 原子替换；`--dry-run` 只统计不写盘。
+> 导入/整理后输入法会自动热重载用户层，无需重启。
+
 ## 运行与热键
 
 - 默认中文模式；`LShift` 单击切换中英；`CapsLock` 开启时字母直通。
@@ -84,6 +108,8 @@ target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
   - 悬浮/托盘右键「设置…」打开常用设置面板，保存时就地写回 `Yzime.ini`（保留其它段落、键与注释），并热重载：
     字号/字体/配色重建候选窗，方案切换重新加载词典（保留用户层），简繁/辅助码/模糊音/各调频开关立即生效，状态图标按 `ShowFloat`/`ShowTray` 显隐。
   - `ShowFloat=1` / `ShowTray=1`（`[Settings]`，默认开启）控制悬浮状态图标与托盘图标是否显示。
+  - 设置面板底部「词库管理…」打开用户词库窗口：导入文本/TSV、从影子 `ciku.db` 导入（可选表与最低权重）、整理、
+    导出文本、查看并删除选中条目、清空（二次确认）；操作结果即时显示并热重载。
 - 自学习/调频配置（`[Settings]`）：`Learning`（默认 1）、`Wordfrequency`（默认 0）、`decfre`、`fixedword`、`Tofirst`。
 - 其它配置（`[Settings]`）：`Traditional=1` 开启简繁转换；`fuzhuma=1` 开启辅助码（输入 `拼音\码`）；
   `Inputscheme=pinyin|xhsp|wubi98|wubi86` 切换方案。

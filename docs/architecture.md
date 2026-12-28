@@ -89,9 +89,9 @@
 ## 6. 里程碑
 
 - **M1（当前）**：绿色模式核心（钩子、全拼/小鹤双拼、简拼、模糊音、候选窗、SendInput、yzd 词典、CLI）。
-- **M2**：形码/五笔、辅助码 `@fzm`、简繁 `@s2t`、自定义短语/魔法字符串、自学习与调频（异步 WAL）、词库管理工具、皮肤。
+- **M2**：形码/五笔、辅助码 `@fzm`、简繁 `@s2t`、自定义短语/魔法字符串、自学习与调频（异步 WAL）、词库管理（导入/整理/导出，CLI + 界面）、皮肤。
 - **M3**：TSF 文本服务（可选增强模式）、UIAccess、剪贴板回退、更好的兼容性矩阵（管理员窗口/Electron/终端/远程桌面）。
-- **M4**：插件、超级命令、多方案切换 UI、词库管理界面。
+- **M4**：插件、超级命令、多方案切换 UI。
 
 ## 7. 技术选型
 
@@ -156,3 +156,29 @@
   - 模糊音：`Engine::set_fuzzy`；辅助码：`Engine::set_fzm`（按 `fuzhuma` 加载或清空 `@fzm.txt`）；简繁：按 `Traditional` 加载或清空 `@s2t.txt`。
   - 字体/字号/配色变化：`CandView::recreate` 重建候选窗与字体/画刷。
   - `ShowFloat`/`ShowTray`：动态创建或销毁悬浮窗/托盘图标，状态颜色沿用当前中/英/停用状态。
+
+## 12. 词库导入与整理
+
+- 核心逻辑（`yzime-core/vocab.rs`）：
+  - 文本解析：每行 `key\tvalue[\tweight]` 或 `key=value[=weight]`，忽略空行与 `#`/`;` 注释；
+    缺少权重用默认权重（默认 5000），同一 `(key, value)` 保留较高权重。
+  - 编码规范化（`normalize_key`）：按当前方案把编码转为词库 key——全拼 `ceshi` → `ce'shi`，小鹤双拼转全拼 key，五笔保持原样；
+    无法解析的编码保持原样。
+  - 合并（`merge_entries`）：同一 `(key, value)` 保留较高权重；用户层已存在且权重更高则未变；
+    基础词典已有且权重不低于导入值则跳过（避免把基础词库重复写入用户层）。
+  - 整理（`organize_user`）：规范化 key/value、清理无效条目、按最低权重过滤、合并重复（保留高权重）。
+  - 备份与落盘：`backup_user_file` 写盘前复制为 `user.yzu.bak`；`save_user_with_backup` 备份后由 `UserDb::save_sync`
+    以临时文件 + rename 原子替换。
+- 影子 `ciku.db` 只读解析（`yzime-dict/sqlite.rs`，纯标准库实现，无第三方依赖）：
+  - 解析 SQLite 3 文件头、表 B-Tree（叶页 0x0D / 内部页 0x05）、记录格式（varint/序列类型/溢出页）与 `sqlite_master`；
+  - 从 `CREATE TABLE` 语句解析列名，按 `key` / `value` / `weight` 列提取条目（`pinyin` 表忽略 `jp` 列）；
+  - `pick_table` 按偏好（当前方案 → `pinyin` → `wubi98` → `wubi86` → 第一个表）自动选表；
+  - 支持 UTF-8 / UTF-16LE / UTF-16BE 文本编码。
+- 入口：
+  - CLI：`yzime-cli words --user <user.yzu> <import|import-db|organize|list|remove|export|stats>`，
+    支持 `--scheme pinyin|xhsp|wubi`、`--default-weight`、`--min-weight`、`--dry-run`、`--key`、`--limit`。
+  - 图形界面（`lexicon.rs`）：设置面板「词库管理…」打开；显示用户层路径与条数、列表（最多前 2000 条）、
+    按钮：导入文本/TSV、从 ciku.db 导入（表可选自动/pinyin/wubi98/wubi86/xiaohe）、整理、导出文本、删除选中、清空词库；
+    文件选择使用系统 `GetOpenFileNameW`/`GetSaveFileNameW`；焦点在词库窗口内时钩子放行按键。
+  - 应用内热重载（`main.rs` 的 `commit_user` / `lexicon_*`）：在用户层副本上执行修改 → 先同步落盘当前状态 → 备份 →
+    原子写入新状态（`AsyncSaver::save_and_wait` 等待写盘完成）→ `Engine::replace_user` 替换用户层并清空当前输入会话。

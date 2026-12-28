@@ -1,4 +1,6 @@
-//! `yzime-cli`：命令行查询与基准工具。
+//! `yzime-cli`：命令行查询、词库管理与基准工具。
+
+mod words;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,6 +11,9 @@ use yzime_dict::Dict;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("words") {
+        return words::run(&args[2..]);
+    }
     let mut dict_path: Option<PathBuf> = None;
     let mut user_path: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
@@ -177,6 +182,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "用法: yzime-cli --dict <pinyin.yzd|wubi98.yzd> [--user <user.yzu>] [--data <Data目录>] [--traditional] [--scheme pinyin|xhsp|wubi] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
+        "用法: yzime-cli --dict <pinyin.yzd|wubi98.yzd> [--user <user.yzu>] [--data <Data目录>] [--traditional] [--scheme pinyin|xhsp|wubi] [--fuzzy] [--limit N] --query <输入>... [--bench N]\n\
+       yzime-cli words --user <user.yzu> <import|import-db|organize|list|remove|export|stats> ...（词库管理，详见 words --help）"
     );
 }

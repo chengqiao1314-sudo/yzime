@@ -120,6 +120,29 @@ impl UserDb {
         changed
     }
 
+    /// 用给定条目整体替换用户层（按 `(key, value)` 排序去重，重复保留较高权重），并标记脏。
+    pub fn replace_all(&mut self, mut entries: Vec<UserEntry>) {
+        entries.sort_by(|a, b| {
+            a.key
+                .cmp(&b.key)
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        let mut out: Vec<UserEntry> = Vec::with_capacity(entries.len());
+        for e in entries {
+            if let Some(last) = out.last_mut() {
+                if last.key == e.key && last.value == e.value {
+                    if e.weight > last.weight {
+                        last.weight = e.weight;
+                    }
+                    continue;
+                }
+            }
+            out.push(e);
+        }
+        self.entries = out;
+        self.dirty = true;
+    }
+
     /// 删除条目（撤销自学习）；返回是否存在并被删除。
     pub fn remove(&mut self, key: &str, value: &str) -> bool {
         let i = self.lower_bound(key, value);
@@ -203,6 +226,7 @@ pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
 struct SaveJob {
     path: PathBuf,
     data: String,
+    done: Option<Sender<()>>,
 }
 
 /// 后台保存线程：合并积压任务，只落盘最新快照。
@@ -218,10 +242,20 @@ impl AsyncSaver {
             .name("yzime-user-save".to_string())
             .spawn(move || {
                 while let Ok(mut job) = rx.recv() {
+                    let mut pending = Vec::new();
                     while let Ok(next) = rx.try_recv() {
+                        if let Some(done) = job.done.take() {
+                            pending.push(done);
+                        }
                         job = next;
                     }
                     let _ = write_atomic(&job.path, &job.data);
+                    for done in pending {
+                        let _ = done.send(());
+                    }
+                    if let Some(done) = job.done.take() {
+                        let _ = done.send(());
+                    }
                 }
             })
             .ok();
@@ -234,7 +268,28 @@ impl AsyncSaver {
     /// 提交一次保存请求（非阻塞）。
     pub fn save(&self, path: PathBuf, data: String) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(SaveJob { path, data });
+            let _ = tx.send(SaveJob {
+                path,
+                data,
+                done: None,
+            });
+        }
+    }
+
+    /// 提交保存并等待后台线程写盘完成（用于词库管理等需要确认落盘的场景）。
+    pub fn save_and_wait(&self, path: PathBuf, data: String) {
+        let (done_tx, done_rx) = mpsc::channel();
+        if let Some(tx) = &self.tx {
+            if tx
+                .send(SaveJob {
+                    path,
+                    data,
+                    done: Some(done_tx),
+                })
+                .is_ok()
+            {
+                let _ = done_rx.recv();
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ pub mod phrase;
 pub mod pinyin;
 pub mod s2t;
 pub mod userdb;
+pub mod vocab;
 
 pub use engine::{Candidate, CandidateSource, Engine, ExactEntry, FreqOptions, QueryResult};
 pub use fzm::Fzm;

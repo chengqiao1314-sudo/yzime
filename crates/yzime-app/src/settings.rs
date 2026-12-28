@@ -20,6 +20,7 @@ const ID_PAGE: i32 = 104;
 const ID_CHK_BASE: i32 = 110;
 const ID_SAVE: i32 = 201;
 const ID_CANCEL: i32 = 202;
+const ID_LEXICON: i32 = 203;
 
 const CHECK_LABELS: [&str; 10] = [
     "简繁转换",
@@ -314,9 +315,9 @@ unsafe fn create(cfg: &Config) {
         "保存",
         (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
         ID_SAVE,
-        s(252),
+        s(144),
         s(340),
-        s(88),
+        s(84),
         s(28),
         font,
     );
@@ -326,9 +327,21 @@ unsafe fn create(cfg: &Config) {
         "取消",
         (BS_PUSHBUTTON as u32) | WS_TABSTOP,
         ID_CANCEL,
-        s(350),
+        s(236),
         s(340),
-        s(88),
+        s(84),
+        s(28),
+        font,
+    );
+    add_ctl(
+        hwnd,
+        "BUTTON",
+        "词库管理…",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
+        ID_LEXICON,
+        s(328),
+        s(340),
+        s(108),
         s(28),
         font,
     );
@@ -456,6 +469,10 @@ unsafe extern "system" fn settings_proc(
                 }
                 if id == ID_CANCEL {
                     DestroyWindow(hwnd);
+                    return 0;
+                }
+                if id == ID_LEXICON {
+                    crate::lexicon::show();
                     return 0;
                 }
             }

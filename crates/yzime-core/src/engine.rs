@@ -124,6 +124,21 @@ impl Engine {
         &mut self.user
     }
 
+    /// 整体替换用户层（词库导入/整理后热重载）。
+    pub fn replace_user(&mut self, user: UserDb) {
+        self.user = user;
+    }
+
+    /// 基础词典中某 `(key, value)` 的权重；不存在返回 `None`。
+    pub fn base_weight(&self, key: &str, value: &str) -> Option<u32> {
+        for i in self.dict.exact_key(key, usize::MAX) {
+            if self.dict.entry_value(i as usize) == value {
+                return Some(self.dict.entry_weight(i as usize));
+            }
+        }
+        None
+    }
+
     pub fn scheme(&self) -> Scheme {
         self.scheme
     }

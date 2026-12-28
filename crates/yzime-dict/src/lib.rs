@@ -3,6 +3,7 @@
 //! 布局说明见 `docs/architecture.md` 第 4 节。
 
 pub mod mapped;
+pub mod sqlite;
 
 use std::collections::HashMap;
 use std::fs::File;

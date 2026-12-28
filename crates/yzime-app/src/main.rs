@@ -9,13 +9,14 @@
 
 mod config;
 mod float;
+mod lexicon;
 mod settings;
 mod tray;
 mod view;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,10 +31,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
 use view::{wide, CandView};
+use yzime_core::vocab::{
+    backup_user_file, merge_entries, organize_user, parse_text_entries, ImportOptions,
+    OrganizeOptions,
+};
 use yzime_core::{
     AsyncSaver, Candidate, CandidateSource, Engine, FreqOptions, Fuzzy, Fzm, PhraseTable, S2t,
-    Scheme, UserDb,
+    Scheme, UserDb, UserEntry,
 };
+use yzime_dict::sqlite::SqliteDb;
 use yzime_dict::Dict;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
@@ -311,8 +317,8 @@ impl AppState {
 
     /// 在钩子回调中调用：决定是否吞掉按键，并只做入队。
     fn on_hook_key(&mut self, vk: u32, down: bool) -> bool {
-        // 焦点在设置窗口内时放行所有按键，避免编辑字体名等输入被钩子截获
-        if settings::owns_foreground() {
+        // 焦点在设置/词库管理窗口内时放行所有按键，避免输入被钩子截获
+        if settings::owns_foreground() || lexicon::owns_foreground() {
             return false;
         }
         let ctrl = key_down(VK_CONTROL as i32);
@@ -922,6 +928,223 @@ pub fn apply_settings(form: settings::SettingsForm) -> Result<(), String> {
         st.sync_tray();
         Ok(())
     })
+}
+
+/// 在用户层副本上执行修改：同步落盘当前状态 → 备份 → 原子写入新状态 → 热重载引擎。
+fn commit_user<F>(edit: F) -> Result<String, String>
+where
+    F: FnOnce(&UserDb, &Engine) -> Result<(UserDb, String), String>,
+{
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else {
+            return Err("输入法尚未初始化".to_string());
+        };
+        let current = st.engine.user().clone();
+        let (new_user, msg) = edit(&current, &st.engine)?;
+        // 先等待此前排队的异步保存完成并把内存最新状态落盘，再备份，最后写入新状态
+        st.saver
+            .save_and_wait(st.user_path.clone(), current.serialize());
+        if let Err(e) = backup_user_file(&st.user_path) {
+            return Err(format!("备份用户词库失败：{e}"));
+        }
+        st.saver
+            .save_and_wait(st.user_path.clone(), new_user.serialize());
+        st.engine.replace_user(new_user);
+        st.user_dirty = false;
+        st.learn.abort();
+        st.clear();
+        st.dirty = true;
+        CandView::hide();
+        Ok(msg)
+    })
+}
+
+/// 词库管理窗口读取当前用户层快照（最多前 `MAX_LIST` 条）。
+pub fn lexicon_snapshot() -> Option<lexicon::LexiconSnapshot> {
+    STATE.with(|s| {
+        let b = s.borrow();
+        let st = b.as_ref()?;
+        let total = st.engine.user().len();
+        let entries: Vec<UserEntry> = st
+            .engine
+            .user()
+            .entries()
+            .iter()
+            .take(lexicon::MAX_LIST)
+            .cloned()
+            .collect();
+        Some(lexicon::LexiconSnapshot {
+            user_path: st.user_path.clone(),
+            total,
+            entries,
+        })
+    })
+}
+
+/// 从文本/TSV 导入用户层。
+pub fn lexicon_import_text(
+    path: &Path,
+    default_weight: u32,
+    min_weight: u32,
+) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 {} 失败：{e}\n仅支持 UTF-8 文本。", path.display()))?;
+    let parsed = parse_text_entries(&text, default_weight);
+    let entries = parsed.entries;
+    let valid_lines = parsed.valid_lines;
+    let invalid_lines = parsed.invalid_lines;
+    commit_user(move |current, engine| {
+        let mut user = current.clone();
+        let stats = merge_entries(
+            &mut user,
+            entries,
+            ImportOptions {
+                default_weight,
+                min_weight,
+                scheme: engine.scheme(),
+            },
+            |k, v| engine.base_weight(k, v),
+        );
+        Ok((
+            user,
+            format!(
+                "导入完成：有效 {} 行（无效 {}）；新增 {}，更新 {}，未变 {}，低权跳过 {}，基础已有跳过 {}。",
+                valid_lines,
+                invalid_lines,
+                stats.added,
+                stats.updated,
+                stats.unchanged,
+                stats.skipped_low,
+                stats.skipped_base
+            ),
+        ))
+    })
+}
+
+/// 从影子 `ciku.db` 指定表导入用户层（表名为 `None` 时按当前方案自动选择）。
+pub fn lexicon_import_db(
+    path: &Path,
+    table: Option<&str>,
+    min_weight: u32,
+) -> Result<String, String> {
+    let db = SqliteDb::open(path).map_err(|e| format!("打开数据库 {} 失败：{e}", path.display()))?;
+    let table_name = match table {
+        Some(t) => t.to_string(),
+        None => {
+            let preferred = STATE
+                .with(|s| {
+                    s.borrow().as_ref().map(|st| match st.cfg.scheme {
+                        Scheme::Wubi => {
+                            if st.cfg.dict_file.eq_ignore_ascii_case("wubi86.yzd") {
+                                "wubi86"
+                            } else {
+                                "wubi98"
+                            }
+                        }
+                        _ => "pinyin",
+                    })
+                })
+                .unwrap_or("pinyin");
+            db.pick_table(preferred)
+                .map_err(|e| format!("选择词库表失败：{e}"))?
+        }
+    };
+    let mut entries: Vec<UserEntry> = Vec::new();
+    let read = db
+        .for_each_entry(&table_name, |k, v, w| {
+            entries.push(UserEntry {
+                key: k.to_string(),
+                value: v.to_string(),
+                weight: w,
+            });
+        })
+        .map_err(|e| format!("读取表 {table_name} 失败：{e}"))?;
+    let table_label = table_name.clone();
+    commit_user(move |current, engine| {
+        let mut user = current.clone();
+        let stats = merge_entries(
+            &mut user,
+            entries,
+            ImportOptions {
+                default_weight: 0,
+                min_weight,
+                scheme: engine.scheme(),
+            },
+            |k, v| engine.base_weight(k, v),
+        );
+        Ok((
+            user,
+            format!(
+                "表 {}：读取 {} 行；新增 {}，更新 {}，未变 {}，低权跳过 {}，基础已有跳过 {}。",
+                table_label,
+                read,
+                stats.added,
+                stats.updated,
+                stats.unchanged,
+                stats.skipped_low,
+                stats.skipped_base
+            ),
+        ))
+    })
+}
+
+/// 整理用户层（去重、清理无效/低权重条目）。
+pub fn lexicon_organize(min_weight: u32) -> Result<String, String> {
+    commit_user(move |current, engine| {
+        let mut user = current.clone();
+        let stats = organize_user(
+            &mut user,
+            OrganizeOptions {
+                min_weight,
+                scheme: engine.scheme(),
+            },
+        );
+        Ok((
+            user,
+            format!(
+                "整理完成：{} → {} 条；清理无效 {}，清理低权重 {}，合并重复 {}。",
+                stats.before, stats.after, stats.removed_invalid, stats.removed_low, stats.merged
+            ),
+        ))
+    })
+}
+
+/// 删除用户层条目。
+pub fn lexicon_remove(key: &str, value: &str) -> Result<String, String> {
+    let key = key.to_string();
+    let value = value.to_string();
+    commit_user(move |current, _| {
+        let mut user = current.clone();
+        if !user.remove(&key, &value) {
+            return Err(format!("未找到条目：{key}\t{value}"));
+        }
+        Ok((user, format!("已删除：{key}\t{value}")))
+    })
+}
+
+/// 清空用户层（写盘前自动备份）。
+pub fn lexicon_clear() -> Result<String, String> {
+    commit_user(|current, _| {
+        let before = current.len();
+        let mut user = current.clone();
+        user.replace_all(Vec::new());
+        Ok((user, format!("已清空用户词库（原有 {before} 条）。")))
+    })
+}
+
+/// 导出用户层为 TSV 文本。
+pub fn lexicon_export(path: &Path) -> Result<String, String> {
+    let data = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|st| (st.engine.user().len(), st.engine.user().serialize()))
+    });
+    let Some((count, data)) = data else {
+        return Err("输入法尚未初始化".to_string());
+    };
+    std::fs::write(path, data).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    Ok(format!("已导出 {count} 条 -> {}", path.display()))
 }
 
 /// 把用户层最新快照交给后台线程原子落盘（无变化时跳过）。
