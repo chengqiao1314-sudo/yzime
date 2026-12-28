@@ -16,6 +16,16 @@ pub struct Config {
     pub scheme: Scheme,
     pub page_size: usize,
     pub fuzzy: Fuzzy,
+    /// 自学习（组词记忆），对应影子 `Learning`
+    pub learning: bool,
+    /// 动态调频，对应影子 `Wordfrequency`
+    pub wordfrequency: bool,
+    /// 重码词降频，对应影子 `decfre`
+    pub decfre: bool,
+    /// 字频固定（单字不调频），对应影子 `fixedword`
+    pub fixedword: bool,
+    /// 一次到顶，对应影子 `Tofirst`
+    pub tofirst: bool,
     pub font_name: String,
     pub font_size: i32,
     pub bg: u32,
@@ -32,6 +42,11 @@ impl Default for Config {
             scheme: Scheme::Pinyin,
             page_size: 7,
             fuzzy: Fuzzy::none(),
+            learning: true,
+            wordfrequency: false,
+            decfre: false,
+            fixedword: false,
+            tofirst: false,
             font_name: "Microsoft YaHei UI".to_string(),
             font_size: 20,
             bg: DEFAULT_BG,
@@ -80,6 +95,11 @@ impl Config {
                             cfg.fuzzy = Fuzzy::common();
                         }
                     }
+                    "learning" => cfg.learning = parse_bool(val),
+                    "wordfrequency" => cfg.wordfrequency = parse_bool(val),
+                    "decfre" => cfg.decfre = parse_bool(val),
+                    "fixedword" => cfg.fixedword = parse_bool(val),
+                    "tofirst" => cfg.tofirst = parse_bool(val),
                     _ => {}
                 },
                 "guistyle" => match key.as_str() {
@@ -111,6 +131,13 @@ impl Config {
         }
         cfg
     }
+}
+
+fn parse_bool(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// 影子配置颜色是 `RRGGBB` 十六进制，转成 Win32 `COLORREF`（0x00BBGGRR）。

@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use yzime_core::{Engine, Fuzzy, Scheme};
+use yzime_core::{Engine, Fuzzy, Scheme, UserDb};
 use yzime_dict::Dict;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut dict_path: Option<PathBuf> = None;
+    let mut user_path: Option<PathBuf> = None;
     let mut queries: Vec<String> = Vec::new();
     let mut scheme = Scheme::Pinyin;
     let mut fuzzy = false;
@@ -22,6 +23,10 @@ fn main() -> ExitCode {
             "--dict" => {
                 i += 1;
                 dict_path = args.get(i).map(PathBuf::from);
+            }
+            "--user" => {
+                i += 1;
+                user_path = args.get(i).map(PathBuf::from);
             }
             "--query" | "-q" => {
                 i += 1;
@@ -74,17 +79,23 @@ fn main() -> ExitCode {
         }
     };
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let engine = Engine::new(
+    let user = user_path
+        .as_ref()
+        .map(|p| UserDb::load(p))
+        .unwrap_or_default();
+    let engine = Engine::with_user(
         dict,
+        user,
         scheme,
         if fuzzy { Fuzzy::common() } else { Fuzzy::none() },
     );
 
     if queries.is_empty() {
         println!(
-            "词典条目 {}，jp 组 {}，打开 {:.2}ms",
+            "词典条目 {}，jp 组 {}，用户层 {} 条，打开 {:.2}ms",
             engine.dict().len(),
             engine.dict().jp_count(),
+            engine.user().len(),
             open_ms
         );
         return ExitCode::SUCCESS;
@@ -106,12 +117,17 @@ fn main() -> ExitCode {
         );
         for (n, c) in res.candidates.iter().enumerate() {
             println!(
-                "  {:>2}. {}  [{} w={} {:?}]",
+                "  {:>2}. {}  [{} w={} {:?}{}]",
                 n + 1,
                 c.value,
                 c.key,
                 c.weight,
-                c.source
+                c.source,
+                if c.rest_letters > 0 {
+                    format!(" rest={}", c.rest_letters)
+                } else {
+                    String::new()
+                }
             );
         }
     }
@@ -139,6 +155,6 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "用法: yzime-cli --dict <pinyin.yzd> [--scheme pinyin|xhsp] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
+        "用法: yzime-cli --dict <pinyin.yzd> [--user <user.yzu>] [--scheme pinyin|xhsp] [--fuzzy] [--limit N] --query <输入>... [--bench N]"
     );
 }

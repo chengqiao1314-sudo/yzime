@@ -15,6 +15,14 @@
 - `SendInput` Unicode 上屏
 - 读取 `Data/Yzime.ini` 的基础配置
 
+阶段 2（M2，进行中）：
+
+- 用户层 `Data/user.yzu`（`key\tvalue\tweight` 文本，启动加载、查询合并）
+- 自学习（组词记忆）：连续选词（≥2 个）且总词长 <9 时自动记住新词，权重取 `max(5000, 同简拼最大权重+1)`；
+  5 秒内按 `Backspace` 可撤销刚学的词
+- 动态调频（`Wordfrequency=1` 开启）：`decfre` 重码词降频、`fixedword` 字频固定、`Tofirst` 一次到顶
+- 写盘走后台线程 + 临时文件 rename 原子替换，不阻塞输入
+
 后续阶段见 [docs/architecture.md](docs/architecture.md)。
 
 ## 目录
@@ -52,6 +60,7 @@ target/release/yzime-app.exe
 - 中文标点：`,` `。` 等常用标点自动全角。
 - `Ctrl+Alt+F12` 启用/禁用输入法；`Ctrl+Alt+Shift+Q` 退出。
 - 配置读取 `Data/Yzime.ini`（`Inputscheme=pinyin|xhsp`、`ListNum`、`mhy`、`TextFont`、`FontSize`、配色等）。
+- 自学习/调频配置（`[Settings]`）：`Learning`（默认 1）、`Wordfrequency`（默认 0）、`decfre`、`fixedword`、`Tofirst`。
 - 自动化测试可设环境变量 `YZIME_TEST_INJECTED=1` 让钩子接受注入按键（正常使用不要设置）。
 
 ## M1 验证结果

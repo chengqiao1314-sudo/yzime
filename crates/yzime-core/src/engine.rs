@@ -1,4 +1,8 @@
 //! 候选引擎：把输入编码转换为候选列表。
+//!
+//! 候选来源 = 只读基础词典（mmap） + 用户层（自学习新词与调频覆盖）。
+//! 完整输入时额外给出“音节边界前缀”的较短词候选（`rest_letters > 0`），
+//! 选中后保留剩余编码继续组词，用于连续选词与自学习。
 
 use std::collections::HashSet;
 
@@ -7,6 +11,7 @@ use yzime_dict::Dict;
 use crate::pinyin::{
     expand_fuzzy_keys, jianpin_of_letters, parse_full, parse_shuangpin, Fuzzy, Parsed, Scheme,
 };
+use crate::userdb::UserDb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateSource {
@@ -26,6 +31,8 @@ pub struct Candidate {
     pub key: String,
     pub weight: u32,
     pub source: CandidateSource,
+    /// 选中该候选后原始编码剩余的字母数（0 表示编码已全部消耗）。
+    pub rest_letters: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -35,8 +42,25 @@ pub struct QueryResult {
     pub candidates: Vec<Candidate>,
 }
 
+/// 合并基础词典与用户层后的条目。
+#[derive(Debug, Clone)]
+pub struct ExactEntry {
+    pub value: String,
+    pub key: String,
+    pub weight: u32,
+}
+
+/// 动态调频选项（对应影子配置 Wordfrequency/decfre/fixedword/Tofirst）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FreqOptions {
+    pub tofirst: bool,
+    pub fixedword: bool,
+    pub decfre: bool,
+}
+
 pub struct Engine {
     dict: Dict,
+    user: UserDb,
     scheme: Scheme,
     fuzzy: Fuzzy,
     max_candidates: usize,
@@ -44,8 +68,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(dict: Dict, scheme: Scheme, fuzzy: Fuzzy) -> Self {
+        Self::with_user(dict, UserDb::new(), scheme, fuzzy)
+    }
+
+    pub fn with_user(dict: Dict, user: UserDb, scheme: Scheme, fuzzy: Fuzzy) -> Self {
         Self {
             dict,
+            user,
             scheme,
             fuzzy,
             max_candidates: 200,
@@ -54,6 +83,14 @@ impl Engine {
 
     pub fn dict(&self) -> &Dict {
         &self.dict
+    }
+
+    pub fn user(&self) -> &UserDb {
+        &self.user
+    }
+
+    pub fn user_mut(&mut self) -> &mut UserDb {
+        &mut self.user
     }
 
     pub fn scheme(&self) -> Scheme {
@@ -90,34 +127,95 @@ impl Engine {
         };
         result.parsed = parsed.clone();
 
+        let letters = normalized
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .count();
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<Candidate> = Vec::new();
 
         if let Some(p) = &parsed {
             let key = p.key_prefix();
+            let full_key = key.as_str();
             if p.complete {
                 // 1. 精确编码优先（同权重按原顺序）
-                for i in self.dict.exact_key(&key, limit) {
-                    self.push(&mut out, &mut seen, i, CandidateSource::Exact);
+                for e in self.exact_entries(&key, limit) {
+                    let rest = rest_letters_for(full_key, letters, &e.key);
+                    self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, rest);
                 }
-                // 2. 更长词（编码前缀）
-                self.add_prefix(&mut out, &mut seen, &key, limit * 2, false, true, None);
-                // 3. 模糊音变体
+                // 2. 前缀分词：较短词（音节边界前缀），选中后保留剩余编码继续组词
+                let n = p.segments.len();
+                if n >= 3 {
+                    for k in (2..n).rev() {
+                        let pk = p.segments[..k].join("'");
+                        let consumed: usize = p.segments[..k].iter().map(|s| s.len()).sum();
+                        let rest = letters.saturating_sub(consumed);
+                        for e in self.exact_entries(&pk, 8) {
+                            self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, rest);
+                        }
+                    }
+                }
+                // 3. 更长词（编码前缀）
+                self.add_prefix_merged(
+                    &mut out,
+                    &mut seen,
+                    &key,
+                    limit * 2,
+                    false,
+                    true,
+                    None,
+                    full_key,
+                    letters,
+                );
+                // 4. 模糊音变体
                 if self.fuzzy.any() {
                     for alt in expand_fuzzy_keys(&p.segments, &self.fuzzy, 32) {
                         if alt == key {
                             continue;
                         }
-                        for i in self.dict.exact_key(&alt, limit) {
-                            self.push(&mut out, &mut seen, i, CandidateSource::Exact);
+                        for e in self.exact_entries(&alt, limit) {
+                            let rest = rest_letters_for(full_key, letters, &e.key);
+                            self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, rest);
                         }
-                        self.add_prefix(&mut out, &mut seen, &alt, limit, false, true, None);
+                        self.add_prefix_merged(
+                            &mut out,
+                            &mut seen,
+                            &alt,
+                            limit,
+                            false,
+                            true,
+                            None,
+                            full_key,
+                            letters,
+                        );
                     }
                 }
             } else {
                 // 末尾不完整音节：同音节数的词优先，再补更长词
                 let prefer = Some(p.segments.len());
-                self.add_prefix(&mut out, &mut seen, &key, limit * 3, false, false, prefer);
+                self.add_prefix_merged(
+                    &mut out,
+                    &mut seen,
+                    &key,
+                    limit * 3,
+                    false,
+                    false,
+                    prefer,
+                    full_key,
+                    letters,
+                );
+                // 前缀分词（末尾不完整音节之前）
+                let n = p.segments.len();
+                if n >= 3 {
+                    for k in (2..n).rev() {
+                        let pk = p.segments[..k].join("'");
+                        let consumed: usize = p.segments[..k].iter().map(|s| s.len()).sum();
+                        let rest = letters.saturating_sub(consumed);
+                        for e in self.exact_entries(&pk, 8) {
+                            self.push_entry(&mut out, &mut seen, e, CandidateSource::Exact, rest);
+                        }
+                    }
+                }
                 // 对前面完整音节做模糊音变体
                 if self.fuzzy.any() && p.segments.len() > 1 {
                     let partial = p.segments.last().unwrap().clone();
@@ -126,7 +224,17 @@ impl Engine {
                         alt.push('\'');
                         alt.push_str(&partial);
                         if alt != key {
-                            self.add_prefix(&mut out, &mut seen, &alt, limit, false, false, prefer);
+                            self.add_prefix_merged(
+                                &mut out,
+                                &mut seen,
+                                &alt,
+                                limit,
+                                false,
+                                false,
+                                prefer,
+                                full_key,
+                                letters,
+                            );
                         }
                     }
                 }
@@ -135,15 +243,25 @@ impl Engine {
             // 单字回退
             if out.len() < limit {
                 let first = &p.segments[0];
-                self.add_prefix(&mut out, &mut seen, first, limit, true, false, None);
+                self.add_prefix_merged(
+                    &mut out,
+                    &mut seen,
+                    first,
+                    limit,
+                    true,
+                    false,
+                    None,
+                    full_key,
+                    letters,
+                );
             }
         }
 
         // 简拼：仅在全拼/双拼无法解析时尝试（如 zg、zgrm）
         if parsed.is_none() {
             if let Some(jp) = jianpin_of_letters(&normalized) {
-                for i in self.dict.jp_lookup(&jp, limit) {
-                    self.push(&mut out, &mut seen, i, CandidateSource::Jianpin);
+                for e in self.jp_entries(&jp, limit) {
+                    self.push_entry(&mut out, &mut seen, e, CandidateSource::Jianpin, 0);
                 }
             }
         }
@@ -153,7 +271,182 @@ impl Engine {
         result
     }
 
-    fn add_prefix(
+    /// 合并基础词典与用户层的精确编码条目（权重降序）。
+    pub fn exact_entries(&self, key: &str, limit: usize) -> Vec<ExactEntry> {
+        if key.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let base = self.dict.exact_key(key, limit);
+        let mut items: Vec<(ExactEntry, usize)> = Vec::with_capacity(base.len() + 4);
+        let mut seen: HashSet<String> = HashSet::new();
+        for (order, idx) in base.into_iter().enumerate() {
+            let i = idx as usize;
+            let value = self.dict.entry_value(i);
+            if value.is_empty() || !seen.insert(value.to_string()) {
+                continue;
+            }
+            let weight = self
+                .user
+                .get(key, value)
+                .unwrap_or(self.dict.entry_weight(i));
+            items.push((
+                ExactEntry {
+                    value: value.to_string(),
+                    key: key.to_string(),
+                    weight,
+                },
+                order,
+            ));
+        }
+        let base_len = items.len();
+        for e in self.user.for_key(key) {
+            if seen.contains(&e.value) {
+                continue;
+            }
+            items.push((
+                ExactEntry {
+                    value: e.value.clone(),
+                    key: e.key.clone(),
+                    weight: e.weight,
+                },
+                base_len,
+            ));
+        }
+        items.sort_by(|a, b| {
+            b.0.weight
+                .cmp(&a.0.weight)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.value.cmp(&b.0.value))
+        });
+        items.truncate(limit);
+        items.into_iter().map(|(e, _)| e).collect()
+    }
+
+    fn prefix_entries(
+        &self,
+        prefix: &str,
+        limit: usize,
+        single_char_only: bool,
+        prefer_syllables: Option<usize>,
+    ) -> Vec<ExactEntry> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let base = self
+            .dict
+            .prefix_key_ranked(prefix, limit, single_char_only, prefer_syllables);
+        let mut items: Vec<(ExactEntry, usize, usize)> = Vec::with_capacity(base.len() + 4);
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for (order, idx) in base.into_iter().enumerate() {
+            let i = idx as usize;
+            let key = self.dict.entry_key(i);
+            let value = self.dict.entry_value(i);
+            if value.is_empty() || !seen.insert((key.to_string(), value.to_string())) {
+                continue;
+            }
+            let weight = self
+                .user
+                .get(key, value)
+                .unwrap_or(self.dict.entry_weight(i));
+            let group = match prefer_syllables {
+                Some(p) if syllable_count(key) != p => 1,
+                _ => 0,
+            };
+            items.push((
+                ExactEntry {
+                    value: value.to_string(),
+                    key: key.to_string(),
+                    weight,
+                },
+                group,
+                order,
+            ));
+        }
+        let base_len = items.len();
+        for e in self.user.for_prefix(prefix) {
+            if single_char_only && e.value.chars().count() != 1 {
+                continue;
+            }
+            if seen.contains(&(e.key.clone(), e.value.clone())) {
+                continue;
+            }
+            let group = match prefer_syllables {
+                Some(p) if syllable_count(&e.key) != p => 1,
+                _ => 0,
+            };
+            items.push((
+                ExactEntry {
+                    value: e.value.clone(),
+                    key: e.key.clone(),
+                    weight: e.weight,
+                },
+                group,
+                base_len,
+            ));
+        }
+        items.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| b.0.weight.cmp(&a.0.weight))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.value.cmp(&b.0.value))
+        });
+        items.truncate(limit);
+        items.into_iter().map(|(e, _, _)| e).collect()
+    }
+
+    fn jp_entries(&self, jp: &str, limit: usize) -> Vec<ExactEntry> {
+        if jp.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let base = self.dict.jp_lookup(jp, limit);
+        let mut items: Vec<(ExactEntry, usize)> = Vec::with_capacity(base.len() + 4);
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for (order, idx) in base.into_iter().enumerate() {
+            let i = idx as usize;
+            let key = self.dict.entry_key(i);
+            let value = self.dict.entry_value(i);
+            if value.is_empty() || !seen.insert((key.to_string(), value.to_string())) {
+                continue;
+            }
+            let weight = self
+                .user
+                .get(key, value)
+                .unwrap_or(self.dict.entry_weight(i));
+            items.push((
+                ExactEntry {
+                    value: value.to_string(),
+                    key: key.to_string(),
+                    weight,
+                },
+                order,
+            ));
+        }
+        let base_len = items.len();
+        for e in self.user.for_jp(jp) {
+            if seen.contains(&(e.key.clone(), e.value.clone())) {
+                continue;
+            }
+            items.push((
+                ExactEntry {
+                    value: e.value.clone(),
+                    key: e.key.clone(),
+                    weight: e.weight,
+                },
+                base_len,
+            ));
+        }
+        items.sort_by(|a, b| {
+            b.0.weight
+                .cmp(&a.0.weight)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.value.cmp(&b.0.value))
+        });
+        items.truncate(limit);
+        items.into_iter().map(|(e, _)| e).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_prefix_merged(
         &self,
         out: &mut Vec<Candidate>,
         seen: &mut HashSet<String>,
@@ -162,13 +455,11 @@ impl Engine {
         single_char_only: bool,
         skip_exact: bool,
         prefer_syllables: Option<usize>,
+        full_key: &str,
+        letters: usize,
     ) {
-        for i in self
-            .dict
-            .prefix_key_ranked(prefix, limit, single_char_only, prefer_syllables)
-        {
-            let idx = i as usize;
-            if skip_exact && self.dict.entry_key(idx) == prefix {
+        for e in self.prefix_entries(prefix, limit, single_char_only, prefer_syllables) {
+            if skip_exact && e.key == prefix {
                 continue;
             }
             let source = if single_char_only {
@@ -176,28 +467,134 @@ impl Engine {
             } else {
                 CandidateSource::Prefix
             };
-            self.push(out, seen, i, source);
+            let rest = rest_letters_for(full_key, letters, &e.key);
+            self.push_entry(out, seen, e, source, rest);
         }
     }
 
-    fn push(
+    fn push_entry(
         &self,
         out: &mut Vec<Candidate>,
         seen: &mut HashSet<String>,
-        idx: u32,
+        e: ExactEntry,
         source: CandidateSource,
+        rest_letters: usize,
     ) {
-        let value = self.dict.entry_value(idx as usize);
-        if value.is_empty() || seen.contains(value) {
+        if e.value.is_empty() || !seen.insert(e.value.clone()) {
             return;
         }
-        seen.insert(value.to_string());
         out.push(Candidate {
-            value: value.to_string(),
-            key: self.dict.entry_key(idx as usize).to_string(),
-            weight: self.dict.entry_weight(idx as usize),
+            value: e.value,
+            key: e.key,
+            weight: e.weight,
             source,
+            rest_letters,
         });
+    }
+
+    /// 判断 `(key, value)` 是否已存在于基础词典或用户层。
+    pub fn has_entry(&self, key: &str, value: &str) -> bool {
+        if self.user.get(key, value).is_some() {
+            return true;
+        }
+        for i in self.dict.exact_key(key, usize::MAX) {
+            if self.dict.entry_value(i as usize) == value {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 某简拼 jp 下的最大权重（基础词典 + 用户层）。
+    pub fn max_weight_for_jp(&self, jp: &str) -> u32 {
+        self.jp_entries(jp, 32)
+            .first()
+            .map(|e| e.weight)
+            .unwrap_or(0)
+    }
+
+    /// 自学习新词：不存在时以 `max(5000, 同 jp 最大权重 + 1)` 插入用户层。
+    /// 返回新词权重；已存在或非法编码返回 `None`。
+    pub fn learn(&mut self, key: &str, value: &str) -> Option<u32> {
+        if key.is_empty()
+            || value.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
+        {
+            return None;
+        }
+        if self.has_entry(key, value) {
+            return None;
+        }
+        let jp = yzime_dict::jp_of_key(key);
+        let weight = self.max_weight_for_jp(&jp).saturating_add(1).max(5000);
+        self.user.set(key, value, weight);
+        Some(weight)
+    }
+
+    /// 删除用户层条目（撤销自学习）。
+    pub fn remove_user(&mut self, key: &str, value: &str) -> bool {
+        self.user.remove(key, value)
+    }
+
+    /// 动态调频：选中候选后提升其权重；`decfre` 时同编码其他词权重 -5。
+    pub fn adjust_frequency(&mut self, key: &str, value: &str, opts: FreqOptions) {
+        let entries = self.exact_entries(key, 500);
+        let Some(pos) = entries.iter().position(|e| e.value == value) else {
+            return;
+        };
+        let cur_weight = entries[pos].weight;
+        if cur_weight == 0 {
+            return;
+        }
+        let is_single = value.chars().count() == 1;
+        if opts.fixedword && is_single {
+            return;
+        }
+        let total = entries.len();
+        let rank = pos + 1;
+        let top_weight = entries[0].weight;
+        let new_weight = if opts.tofirst {
+            top_weight.saturating_add(1)
+        } else if total == 1 {
+            cur_weight.saturating_add(1)
+        } else {
+            let denom: f64 = if rank < 5 {
+                (rank - 1).max(1) as f64
+            } else {
+                (2.0 * rank as f64 - 6.0) / (rank as f64 - 4.0)
+            };
+            let w = cur_weight as f64 + 1.0 + (top_weight as f64 - cur_weight as f64) / denom;
+            (w.round() as u32).max(cur_weight.saturating_add(1))
+        };
+
+        if opts.decfre && !is_single {
+            for (i, e) in entries.iter().enumerate() {
+                if i == pos || e.weight == 0 {
+                    continue;
+                }
+                let nw = e.weight.saturating_sub(5);
+                self.set_effective_weight(&e.key, &e.value, nw);
+            }
+        }
+        self.set_effective_weight(key, value, new_weight);
+    }
+
+    /// 写入权重覆盖；若与基础词典权重相同则移除覆盖，保持用户层精简。
+    fn set_effective_weight(&mut self, key: &str, value: &str, weight: u32) {
+        let base_weight = self
+            .dict
+            .exact_key(key, usize::MAX)
+            .into_iter()
+            .find(|&i| self.dict.entry_value(i as usize) == value)
+            .map(|i| self.dict.entry_weight(i as usize));
+        match base_weight {
+            Some(bw) if bw == weight => {
+                self.user.remove(key, value);
+            }
+            _ => {
+                self.user.set(key, value, weight);
+            }
+        }
     }
 }
 
@@ -208,4 +605,194 @@ pub fn normalize_input(input: &str) -> String {
         .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+fn syllable_count(key: &str) -> usize {
+    key.bytes().filter(|&b| b == b'\'').count() + 1
+}
+
+/// 候选编码是完整编码的音节边界前缀时，返回剩余字母数；否则为 0。
+fn rest_letters_for(full_key: &str, letters: usize, cand_key: &str) -> usize {
+    if cand_key.len() < full_key.len()
+        && full_key.as_bytes().starts_with(cand_key.as_bytes())
+        && full_key.as_bytes()[cand_key.len()] == b'\''
+    {
+        let consumed = cand_key
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .count();
+        letters.saturating_sub(consumed)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_engine(data: &str, user: UserDb) -> Engine {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!(
+            "yzime_engine_test_{}_{}.yzd",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        yzime_dict::build_from_tsv(Cursor::new(data), &tmp).unwrap();
+        let dict = Dict::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        Engine::with_user(dict, user, Scheme::Pinyin, Fuzzy::none())
+    }
+
+    #[test]
+    fn partial_selection_candidates() {
+        let engine = test_engine(
+            "zhong'guo\t中国\t500\nzhong'guo'ren'min\t中国人民\t400\nren'min\t人民\t300\nzhong\t中\t100\n",
+            UserDb::new(),
+        );
+        let res = engine.query("zhongguorenmin", 20);
+        let first = &res.candidates[0];
+        assert_eq!(first.value, "中国人民");
+        assert_eq!(first.rest_letters, 0);
+
+        let partial = res
+            .candidates
+            .iter()
+            .find(|c| c.value == "中国")
+            .expect("应包含音节前缀词 中国");
+        assert_eq!(partial.key, "zhong'guo");
+        assert_eq!(partial.rest_letters, 6); // renmin
+
+        // 不完整输入 zhongguor：中国人民(3音节) 优先，同时给出 中国(rest=1)
+        let res = engine.query("zhongguor", 20);
+        assert_eq!(res.candidates[0].value, "中国人民");
+        let partial = res.candidates.iter().find(|c| c.value == "中国").unwrap();
+        assert_eq!(partial.rest_letters, 1);
+    }
+
+    #[test]
+    fn learn_new_phrase_and_query() {
+        let mut engine = test_engine(
+            "zhong'guo\t中国\t500\nren'min\t人民\t300\nzhong\t中\t100\n",
+            UserDb::new(),
+        );
+        // 未学习前：zhongguorenmin 首选是前缀词 中国（剩余 renmin）
+        let res = engine.query("zhongguorenmin", 20);
+        assert_eq!(res.candidates[0].value, "中国");
+        assert_eq!(res.candidates[0].rest_letters, 6);
+        assert!(res.candidates.iter().all(|c| c.value != "中国人民"));
+
+        // 组词自学习
+        let w = engine.learn("zhong'guo'ren'min", "中国人民").unwrap();
+        assert_eq!(w, 5000); // 无同 jp 条目 → 5000
+        assert!(engine.user().is_dirty());
+
+        // 学习后：精确命中，权重最高
+        let res = engine.query("zhongguorenmin", 20);
+        assert_eq!(res.candidates[0].value, "中国人民");
+        assert_eq!(res.candidates[0].key, "zhong'guo'ren'min");
+        assert_eq!(res.candidates[0].weight, 5000);
+
+        // 简拼也能查到
+        let res = engine.query("zgrm", 20);
+        assert!(res.candidates.iter().any(|c| c.value == "中国人民"));
+
+        // 已存在不重复学习
+        assert_eq!(engine.learn("zhong'guo'ren'min", "中国人民"), None);
+
+        // 撤销
+        assert!(engine.remove_user("zhong'guo'ren'min", "中国人民"));
+        let res = engine.query("zhongguorenmin", 20);
+        assert!(res.candidates.iter().all(|c| c.value != "中国人民"));
+    }
+
+    #[test]
+    fn learn_weight_follows_jp_max() {
+        let mut engine = test_engine(
+            "zhong'guo'ren'ming\t中国人名\t9000\n",
+            UserDb::new(),
+        );
+        let w = engine.learn("zhong'guo'ren'min", "中国人民").unwrap();
+        assert_eq!(w, 9001);
+        assert_eq!(engine.max_weight_for_jp("z'g'r'm"), 9001);
+    }
+
+    #[test]
+    fn frequency_adjust() {
+        let data = "shi\t是\t1000\nshi\t时\t900\nshi\t事\t500\n";
+        let mut engine = test_engine(data, UserDb::new());
+        let opts = FreqOptions::default();
+
+        // 第 3 名：denom = max(3-1,1) = 2 → 500 + 1 + (1000-500)/2 = 751
+        engine.adjust_frequency("shi", "事", opts);
+        assert_eq!(engine.user().get("shi", "事"), Some(751));
+        let res = engine.query("shi", 10);
+        assert_eq!(res.candidates[2].value, "事");
+        assert_eq!(res.candidates[2].weight, 751);
+
+        // 一次到顶
+        engine.adjust_frequency(
+            "shi",
+            "事",
+            FreqOptions {
+                tofirst: true,
+                ..opts
+            },
+        );
+        let res = engine.query("shi", 10);
+        assert_eq!(res.candidates[0].value, "事");
+        assert_eq!(res.candidates[0].weight, 1001);
+
+        // 字频固定：单字不调频
+        let mut engine2 = test_engine(data, UserDb::new());
+        engine2.adjust_frequency(
+            "shi",
+            "时",
+            FreqOptions {
+                fixedword: true,
+                ..opts
+            },
+        );
+        assert_eq!(engine2.user().len(), 0);
+
+        // 重码词降频：选中“中过”(第2名) → 中过 1001；中国 995；忠果 495
+        let multi = "zhong'guo\t中国\t1000\nzhong'guo\t中过\t900\nzhong'guo\t忠果\t500\n";
+        let mut engine3 = test_engine(multi, UserDb::new());
+        engine3.adjust_frequency(
+            "zhong'guo",
+            "中过",
+            FreqOptions {
+                decfre: true,
+                ..opts
+            },
+        );
+        let res = engine3.query("zhongguo", 10);
+        assert_eq!(res.candidates[0].value, "中过");
+        assert_eq!(res.candidates[0].weight, 1001);
+        assert_eq!(res.candidates[1].value, "中国");
+        assert_eq!(res.candidates[1].weight, 995);
+        assert_eq!(res.candidates[2].value, "忠果");
+        assert_eq!(res.candidates[2].weight, 495);
+
+        // 单候选：权重 +1
+        let mut engine4 = test_engine("nihao\t你好\t700\n", UserDb::new());
+        engine4.adjust_frequency("nihao", "你好", opts);
+        assert_eq!(engine4.user().get("nihao", "你好"), Some(701));
+    }
+
+    #[test]
+    fn user_weight_override_reorders() {
+        let mut user = UserDb::new();
+        user.set("zhong'guo", "中过", 9999);
+        let engine = test_engine("zhong'guo\t中国\t500\nzhong'guo\t中过\t50\n", user);
+        let res = engine.query("zhongguo", 10);
+        assert_eq!(res.candidates[0].value, "中过");
+        assert_eq!(res.candidates[0].weight, 9999);
+        assert_eq!(res.candidates[1].value, "中国");
+        assert_eq!(res.candidates[1].weight, 500);
+    }
 }

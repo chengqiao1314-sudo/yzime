@@ -1,8 +1,9 @@
-//! 影子输入法原生重写 —— M1 主程序（绿色模式）。
+//! 影子输入法原生重写 —— M2 主程序（绿色模式）。
 //!
 //! 线程模型：
 //! - 钩子回调（`WH_KEYBOARD_LL`）只做按键分类/吞键判断，并把事件入队后立即返回；
-//! - 主消息循环处理队列：更新编码、查询词典、刷新候选窗、`SendInput` 上屏。
+//! - 主消息循环处理队列：更新编码、查询词典、刷新候选窗、`SendInput` 上屏；
+//! - 自学习/调频写入内存用户层，由定时器批量提交给后台线程原子落盘。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,6 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -25,11 +27,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
 use view::{wide, CandView};
-use yzime_core::{Candidate, Engine};
+use yzime_core::{AsyncSaver, Candidate, Engine, FreqOptions, UserDb};
 use yzime_dict::Dict;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
 const HOTKEY_QUIT_VK: u32 = 0x51; // Q
+const TIMER_SAVE: usize = 1;
 
 /// 仅用于自动化测试：设置环境变量 `YZIME_TEST_INJECTED=1` 时接受注入按键。
 static ACCEPT_INJECTED: AtomicBool = AtomicBool::new(false);
@@ -47,6 +50,62 @@ enum KeyEvent {
     PageUp,
     PageDown,
     Punct(char),
+    /// 非输入状态下 Backspace 撤销刚自学习的新词（按键本身仍透传）
+    UndoLearn,
+}
+
+/// 一次输入会话内的选词记录（用于组词自学习）与最近学习词的可撤销信息。
+#[derive(Default)]
+struct LearnState {
+    keys: Vec<String>,
+    value: String,
+    count: usize,
+    undo: Option<UndoEntry>,
+}
+
+struct UndoEntry {
+    key: String,
+    value: String,
+    deadline: Instant,
+}
+
+impl LearnState {
+    /// 结束本次会话：满足条件时学习新词，返回 `(key, value)`。
+    fn finish(&mut self, learning: bool, engine: &mut Engine) -> Option<(String, String)> {
+        let count = std::mem::take(&mut self.count);
+        let keys = std::mem::take(&mut self.keys);
+        let value = std::mem::take(&mut self.value);
+        if !learning || count <= 1 || keys.is_empty() || value.is_empty() {
+            return None;
+        }
+        if value.chars().count() >= 9 {
+            return None;
+        }
+        let key = keys.join("'");
+        if engine.learn(&key, &value).is_some() {
+            self.undo = Some(UndoEntry {
+                key: key.clone(),
+                value: value.clone(),
+                deadline: Instant::now() + Duration::from_secs(5),
+            });
+            Some((key, value))
+        } else {
+            None
+        }
+    }
+
+    /// 放弃本次会话（Esc/Enter/清空等），不学习。
+    fn abort(&mut self) {
+        self.keys.clear();
+        self.value.clear();
+        self.count = 0;
+    }
+
+    fn push(&mut self, key: &str, value: &str) {
+        self.keys.push(key.to_string());
+        self.value.push_str(value);
+        self.count += 1;
+    }
 }
 
 struct AppState {
@@ -64,6 +123,10 @@ struct AppState {
     queue: VecDeque<KeyEvent>,
     host: HWND,
     dirty: bool,
+    learn: LearnState,
+    user_path: PathBuf,
+    saver: AsyncSaver,
+    user_dirty: bool,
 }
 
 thread_local! {
@@ -85,6 +148,57 @@ impl AppState {
         self.page = 0;
         self.selected = 0;
         self.composing = !self.input.is_empty();
+    }
+
+    fn sync_user_dirty(&mut self) {
+        if self.engine.user().is_dirty() {
+            self.user_dirty = true;
+        }
+    }
+
+    /// 选中候选：上屏、调频、累积组词会话；部分匹配时保留剩余编码继续组词。
+    fn select_candidate(&mut self, idx: usize) -> Option<String> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let cand = self.candidates[idx.min(self.candidates.len() - 1)].clone();
+        let text = cand.value.clone();
+
+        // 动态调频（Wordfrequency）
+        if self.cfg.wordfrequency {
+            let opts = FreqOptions {
+                tofirst: self.cfg.tofirst,
+                fixedword: self.cfg.fixedword,
+                decfre: self.cfg.decfre,
+            };
+            self.engine.adjust_frequency(&cand.key, &cand.value, opts);
+            self.sync_user_dirty();
+        }
+
+        // 记录本次会话的选词（组词自学习）
+        self.learn.push(&cand.key, &cand.value);
+
+        if cand.rest_letters > 0 {
+            let remaining = remaining_input(&self.input, cand.rest_letters);
+            if !remaining.is_empty() {
+                self.input = remaining;
+                self.refresh_candidates();
+                self.dirty = true;
+                return Some(text);
+            }
+        }
+
+        // 编码全部消耗：结束会话，满足条件则学习新词
+        if self.cfg.learning && self.learn.count > 1 {
+            if self.learn.finish(self.cfg.learning, &mut self.engine).is_some() {
+                self.sync_user_dirty();
+            }
+        } else {
+            self.learn.abort();
+        }
+        self.clear();
+        self.dirty = true;
+        Some(text)
     }
 
     fn page_count(&self) -> usize {
@@ -128,6 +242,7 @@ impl AppState {
             if vk == VK_F12 as u32 {
                 self.enabled = !self.enabled;
                 if !self.enabled {
+                    self.learn.abort();
                     self.clear();
                     self.dirty = true;
                     CandView::hide();
@@ -150,6 +265,7 @@ impl AppState {
             } else {
                 if self.lshift_down && !self.lshift_other {
                     self.chinese = !self.chinese;
+                    self.learn.abort();
                     self.clear();
                     self.dirty = true;
                     CandView::hide();
@@ -189,6 +305,14 @@ impl AppState {
                     }
                     true
                 } else {
+                    // 5 秒内按 Backspace：撤销刚自学习的新词（按键本身透传）
+                    if down {
+                        if let Some(u) = &self.learn.undo {
+                            if Instant::now() <= u.deadline {
+                                self.push_event(KeyEvent::UndoLearn);
+                            }
+                        }
+                    }
                     false
                 }
             }
@@ -314,6 +438,7 @@ impl AppState {
             KeyEvent::Backspace => {
                 self.input.pop();
                 if self.input.is_empty() {
+                    self.learn.abort();
                     self.clear();
                 } else {
                     self.refresh_candidates();
@@ -322,10 +447,11 @@ impl AppState {
                 None
             }
             KeyEvent::Space => {
-                if let Some(text) = self.take_selected_or_first() {
-                    Some(text)
+                if !self.input.is_empty() && !self.candidates.is_empty() {
+                    self.select_current()
                 } else if !self.input.is_empty() {
                     let raw = self.input.clone();
+                    self.learn.abort();
                     self.clear();
                     self.dirty = true;
                     Some(raw)
@@ -338,12 +464,14 @@ impl AppState {
                     None
                 } else {
                     let raw = self.input.clone();
+                    self.learn.abort();
                     self.clear();
                     self.dirty = true;
                     Some(raw)
                 }
             }
             KeyEvent::Esc => {
+                self.learn.abort();
                 self.clear();
                 self.dirty = true;
                 None
@@ -351,10 +479,7 @@ impl AppState {
             KeyEvent::Digit(n) => {
                 let idx = self.page * self.cfg.page_size + (n - 1);
                 if n >= 1 && idx < self.candidates.len() {
-                    let text = self.candidates[idx].value.clone();
-                    self.clear();
-                    self.dirty = true;
-                    Some(text)
+                    self.select_candidate(idx)
                 } else {
                     None
                 }
@@ -393,31 +518,56 @@ impl AppState {
             KeyEvent::Punct(ch) => {
                 let mut prefix = String::new();
                 if !self.input.is_empty() {
-                    if let Some(text) = self.take_selected_or_first() {
-                        prefix = text;
-                    } else {
-                        prefix = std::mem::take(&mut self.input);
+                    if !self.candidates.is_empty() {
+                        if let Some(text) = self.select_current() {
+                            prefix.push_str(&text);
+                        }
                     }
+                    // 标点结束输入：剩余编码原样上屏，不继续学习
+                    if !self.input.is_empty() {
+                        prefix.push_str(&self.input);
+                    }
+                    self.learn.abort();
+                    self.clear();
                 }
-                self.clear();
                 self.dirty = true;
                 prefix.push(ch);
                 Some(prefix)
             }
+            KeyEvent::UndoLearn => {
+                if let Some(u) = self.learn.undo.take() {
+                    if Instant::now() <= u.deadline && self.engine.remove_user(&u.key, &u.value) {
+                        self.sync_user_dirty();
+                    }
+                }
+                None
+            }
         }
     }
 
-    fn take_selected_or_first(&mut self) -> Option<String> {
+    fn select_current(&mut self) -> Option<String> {
         if self.candidates.is_empty() {
             return None;
         }
         let ps = self.cfg.page_size.max(1);
         let idx = (self.page * ps + self.selected).min(self.candidates.len() - 1);
-        let text = self.candidates[idx].value.clone();
-        self.clear();
-        self.dirty = true;
-        Some(text)
+        self.select_candidate(idx)
     }
+}
+
+/// 取原始编码末尾 `rest_letters` 个字母作为剩余编码。
+fn remaining_input(input: &str, rest_letters: usize) -> String {
+    let letters: Vec<char> = input
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    if rest_letters == 0 {
+        return String::new();
+    }
+    if rest_letters >= letters.len() {
+        return letters.into_iter().collect();
+    }
+    letters[letters.len() - rest_letters..].iter().collect()
 }
 
 fn key_down(vk: i32) -> bool {
@@ -465,12 +615,35 @@ unsafe extern "system" fn host_proc(
             process_events();
             0
         }
+        WM_TIMER => {
+            if wparam == TIMER_SAVE {
+                flush_user();
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 把用户层最新快照交给后台线程原子落盘（无变化时跳过）。
+fn flush_user() {
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else {
+            return;
+        };
+        if !st.user_dirty {
+            return;
+        }
+        st.user_dirty = false;
+        let data = st.engine.user().serialize();
+        st.engine.user_mut().clear_dirty();
+        st.saver.save(st.user_path.clone(), data);
+    });
 }
 
 fn process_events() {
@@ -647,7 +820,9 @@ fn main() {
             return;
         }
     };
-    let engine = Engine::new(dict, cfg.scheme, cfg.fuzzy);
+    let user_path = data_dir.join("user.yzu");
+    let user = UserDb::load(&user_path);
+    let engine = Engine::with_user(dict, user, cfg.scheme, cfg.fuzzy);
 
     // 创建候选窗与宿主窗口
     if !CandView::create(&cfg) {
@@ -707,8 +882,15 @@ fn main() {
             queue: VecDeque::new(),
             host,
             dirty: false,
+            learn: LearnState::default(),
+            user_path,
+            saver: AsyncSaver::start(),
+            user_dirty: false,
         });
     });
+    unsafe {
+        SetTimer(host, TIMER_SAVE, 1000, None);
+    }
 
     let hook = unsafe {
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0)
@@ -735,4 +917,12 @@ fn main() {
         }
         UnhookWindowsHookEx(hook);
     }
+    // 退出前同步落盘，避免丢失最后一次自学习/调频
+    STATE.with(|s| {
+        if let Some(st) = s.borrow().as_ref() {
+            if st.user_dirty {
+                let _ = st.engine.user().save_sync(&st.user_path);
+            }
+        }
+    });
 }

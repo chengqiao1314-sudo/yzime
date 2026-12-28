@@ -98,3 +98,19 @@
 - 语言：Rust（1.95，`x86_64-pc-windows-msvc`），仅依赖 `windows-sys`（Win32 FFI），无其它第三方 crate。
 - 构建：`cargo build --release`；产物为单 exe，静态 CRT（Rust MSVC 默认）。
 - 词典读取：`CreateFileMapping`/`MapViewOfFile` 只读映射，按需分页，启动不读整库。
+
+## 8. 用户层与自学习/调频（M2）
+
+- 用户层文件 `Data/user.yzu`：UTF-8 文本，每行 `key\tvalue\tweight`，按 `(key, value)` 升序。
+  既保存自学习新词，也保存调频后的权重覆盖（与基础词典同 `(key, value)` 时以用户层为准）。
+- 查询合并：精确/前缀/简拼查询同时合并基础词典与用户层条目，按权重降序输出。
+- 前缀分词：完整输入（≥3 音节）在精确候选之后追加音节边界前缀的较短词候选（`rest_letters > 0`），
+  选中后保留剩余编码继续组词，用于连续选词与组词自学习。
+- 自学习（`Learning=1`）：一次输入会话内连续选词 ≥2 个、总词长 <9、非 Esc/Enter/Backspace 结束时，
+  若 `(key, value)` 不存在则插入用户层，权重 `max(5000, 同 jp 最大权重 + 1)`；
+  学习后 5 秒内、非输入状态下按 `Backspace` 删除该词（按键本身仍透传）。
+- 动态调频（`Wordfrequency=1`）：选中候选后提升权重
+  `weight + 1 + (top - weight) / denom`（`rank<5` 时 `denom=max(rank-1,1)`，否则 `(2*rank-6)/(rank-4)`）；
+  `Tofirst` 直接置顶为 `top+1`；`fixedword` 单字不调频；`decfre` 选中多字词时同编码其他词权重 -5。
+- 落盘：主线程只改内存并置脏标记；`WM_TIMER`（1 秒）序列化快照交给后台线程，
+  写临时文件后 `rename` 原子替换；退出前同步落盘一次。
