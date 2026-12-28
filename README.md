@@ -46,6 +46,20 @@
 
 完整使用说明见 [docs/usage.md](docs/usage.md)；后续阶段见 [docs/architecture.md](docs/architecture.md)。
 
+## 分发目录（dist/）
+
+```
+dist/
+  yzime-app.exe          输入法主程序（必需）
+  Data/                  词典与配置（必需，首次运行前请保持与 exe 同目录）
+  tools/
+    yzdict.exe           可选：基础词典维护（dump/info/build）
+    yzime-cli.exe        可选：命令行查询、基准与词库管理（words 子命令）
+```
+
+`yzdict` 与 `yzime-cli` 不是运行输入法所必需，仅在用户需要直接修改 `.yzd` 基础词典或命令行批量管理词库时使用；
+普通加词/改词/删词直接用「词库管理…」写入 `Data/user.yzu` 即可。
+
 ## 目录
 
 | 目录 | 内容 |

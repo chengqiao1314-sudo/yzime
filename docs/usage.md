@@ -31,7 +31,12 @@ Data/
   @punct.txt      可选：自定义中文标点（每行 `ASCII字符<TAB>输出文本`）
   customs.txt     自定义短语
   symbol.txt      符号命令表
+tools/
+  yzdict.exe      可选：基础词典维护（dump/info/build）
+  yzime-cli.exe   可选：命令行查询/基准/词库管理（words 子命令）
 ```
+
+> `tools/` 为可选维护工具，输入法运行本身不依赖它们；普通加词/改词/删词用「词库管理…」或 `Ctrl+=` 写入 `user.yzu` 即可。
 
 1. 把 `yzime-app.exe` 与 `Data/` 放在同一目录；
 2. 双击 `yzime-app.exe` 启动（无主窗口，右下角出现悬浮状态图标与托盘图标）；
@@ -200,26 +205,28 @@ Data/
 
 ### 6.4 命令行管理（与界面共用逻辑）
 
+以下命令在输入法目录（`dist/`）下执行，`yzime-cli.exe` 位于 `tools/`：
+
 ```bash
 # 导入文本/TSV（默认权重 5000）
-yzime-cli.exe words --user Data/user.yzu import my-words.tsv --default-weight 5000
+tools/yzime-cli.exe words --user Data/user.yzu import my-words.tsv --default-weight 5000
 
 # 从影子 ciku.db 导入指定表，只保留权重 >= 20
-yzime-cli.exe words --user Data/user.yzu import-db "D:/.../Data/ciku.db" wubi98 --min-weight 20
+tools/yzime-cli.exe words --user Data/user.yzu import-db "D:/.../Data/ciku.db" wubi98 --min-weight 20
 
 # 整理 / 查看 / 删除 / 导出 / 统计
-yzime-cli.exe words --user Data/user.yzu organize --min-weight 100
-yzime-cli.exe words --user Data/user.yzu list --key zhong --limit 20
-yzime-cli.exe words --user Data/user.yzu remove "zhong'guo" 中国
-yzime-cli.exe words --user Data/user.yzu export user-export.tsv
-yzime-cli.exe words --user Data/user.yzu stats
+tools/yzime-cli.exe words --user Data/user.yzu organize --min-weight 100
+tools/yzime-cli.exe words --user Data/user.yzu list --key zhong --limit 20
+tools/yzime-cli.exe words --user Data/user.yzu remove "zhong'guo" 中国
+tools/yzime-cli.exe words --user Data/user.yzu export user-export.tsv
+tools/yzime-cli.exe words --user Data/user.yzu stats
 ```
 
 - 方案参数 `--scheme pinyin|xhsp|ziranma|microsoft|sogou|jiajia|abc|xiaoyue|daniu|wubi98|wubi86|...`
   （默认 `pinyin`）；`--dry-run` 只统计不写盘。
-- 命令行查询/基准：`yzime-cli.exe --dict Data/pinyin.yzd --query zhongguo`、`--bench`；
+- 命令行查询/基准：`tools/yzime-cli.exe --dict Data/pinyin.yzd --query zhongguo`、`--bench`；
   英文查询加 `--english`（读取同目录 `English.yzd`）；形码 `z` 引导拼音加 `--z-guide`。
-- 构建/查看词典：`yzdict.exe build <词库文本> Data/pinyin.yzd`、`yzdict.exe info Data/pinyin.yzd`。
+- 构建/查看词典：`tools/yzdict.exe build <词库文本> Data/pinyin.yzd`、`tools/yzdict.exe info Data/pinyin.yzd`。
 
 ### 6.5 修改/替换内置词典（`.yzd` 怎么打开）
 
@@ -230,13 +237,13 @@ yzime-cli.exe words --user Data/user.yzu stats
 
 ```bash
 # 1. 把 .yzd 导出为可编辑的 TSV 文本（编码<TAB>词语<TAB>权重）
-yzdict.exe dump Data/pinyin.yzd pinyin.tsv
+tools/yzdict.exe dump Data/pinyin.yzd pinyin.tsv
 
 # 2. 用记事本 / VS Code / Excel 编辑 pinyin.tsv（UTF-8，每行 编码<TAB>词语<TAB>权重）
 
 # 3. 重新构建并覆盖原词典，重启输入法
-yzdict.exe build pinyin.tsv Data/pinyin.yzd
-yzdict.exe info Data/pinyin.yzd
+tools/yzdict.exe build pinyin.tsv Data/pinyin.yzd
+tools/yzdict.exe info Data/pinyin.yzd
 ```
 
 `yzdict` 同时支持 `拼音\t汉字\t权重` 与 `拼音=汉字=权重` 两种行格式；同 `(编码, 词语)` 去重取最高权重，
