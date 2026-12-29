@@ -78,7 +78,7 @@ dist/
 cargo build --release
 
 # 2. 从影子 24.01.23 Data 目录导出全量词表（pinyin/形码/English/symbol 等）
-python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01.23/影子输入法24.01.23/Data" Data
+python tools/export_shadow.py "<影子输入法解压目录>/Data" Data
 target/release/yzdict.exe build Data/pinyin.tsv data/pinyin.yzd
 
 # 3. 命令行验证
@@ -95,7 +95,7 @@ target/release/yzime-app.exe
 ```bash
 # 导出 pinyin/wubi98/wubi86/xiaohe/zhengma/cangjie/xinshiji/xingyi/xiandaiwubi/wubihua/English 等 TSV
 # 以及 customs.txt、symbol.txt，并复制 @fzm.txt、@s2t.txt、@notes.txt
-python tools/export_shadow.py "D:/Downloads/影子输入法/影子输入法24.01.23/影子输入法24.01.23/Data" Data
+python tools/export_shadow.py "<影子输入法解压目录>/Data" Data
 
 # 构建词典（Inputscheme 取 wubi98/wubi86/zhengma/cangjie/... 或 pinyin/xhsp/ziranma/...）
 target/release/yzdict.exe build Data/wubi98.tsv Data/wubi98.yzd
