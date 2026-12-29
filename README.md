@@ -160,5 +160,10 @@ target/release/yzime-cli.exe words --user Data/user.yzu export user-export.tsv
 
 ## 许可
 
+本项目采用 [MIT + No Capture License (MITNC-1.1)](https://github.com/the-shop/mitnc)：
+在 MIT 宽松许可的基础上，限制对公开成果实施非对称研究封锁或 VIP 门槛化的 AI 实验室及其关联方使用
+（`NC` 指 No Capture，并非“非商业”，个人与普通公司仍可自由使用、修改、分发和商用）。
+该许可属于源码可用（source-available），不是 OSI 开源许可，GitHub/Gitee 等平台不会将其识别为标准许可证。
+
 本项目为独立重写实现，不复制影子输入法（AutoHotkey 版）的源代码，仅兼容其公开的数据格式。
 影子输入法原始作品的版权归原作者所有。
