@@ -6,3 +6,6 @@
 *.log
 *.pdb
 .DS_Store
+*.rar
+/test_pic/
+/.screenshots/
